@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">SKYDIVE X ANYA</string>
+    <string name="phase_badge">PHASE 5 · SKYDIVE + ANYA</string>
+    <string name="studio_title">SKYDIVE X ANYA</string>
+    <string name="studio_subtitle">Voice-first companion paired with user-approved phone automation.</string>
+    <string name="local_first_badge">No Sign-In Required</string>
+    <string name="skydive_accessibility_description">Allows SKYDIVE to read on-screen controls and execute user-approved taps, scrolls, navigation, and text input when you issue a command. Sensitive actions always require confirmation and can be halted anytime with Emergency STOP.</string>
+    <string name="preview_primary_sentence">Hi there! What are we doing today?</string>
+    <string name="preview_warmth_sentence">Oh, I\'m so happy to see you! Let\'s do something fun together.</string>
+    <string name="preview_playful_sentence">Wait a second! Did you see that? Okay, I just had a really fun idea!</string>
+    <string name="preview_clarity_sentence">Good morning! It is Tuesday at seven thirty, and everything is ready for you.</string>
+    <string name="cd_anya_portrait">Anya companion voice portrait</string>
+    <string name="cd_play_preview">Play voice preview</string>
+    <string name="cd_stop_speech">Stop speech playback</string>
+    <string name="cd_open_tts_settings">Open Android TTS settings</string>
+    <string name="cd_install_voices">Install offline TTS voice data</string>
+    <string name="cd_save_profile">Save persistent English voice profile</string>
+    <string name="cd_reset_defaults">Restore default voice preset</string>
+    <string name="cd_refresh_voices">Rescan installed voices</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "SKYDIVE X ANYA",
+  "description": "Autonomous Android AI agent with an animated floating anime companion, screen-edge Peek Mode, natural emotional voice engine, and offline/local-network AI support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
