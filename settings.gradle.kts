@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "SKYDIVE X ANYA"
+rootProject.name = "ANYADIVE"
 
 include(":app")

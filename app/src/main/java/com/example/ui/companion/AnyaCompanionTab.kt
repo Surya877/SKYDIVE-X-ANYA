@@ -1,13 +1,25 @@
 package com.example.ui.companion
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -17,10 +29,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -41,44 +57,74 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Verified
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.outlined.MicOff
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PersonOff
+import androidx.compose.material.icons.outlined.Vibration
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.anya_companion.AnyaBuddyBrain
+import com.example.anya_companion.AnyaDragBehavior
+import com.example.anya_companion.AnyaHitZone
+import com.example.anya_companion.AnyaVisibilityCommand
+import kotlinx.coroutines.launch
+import kotlin.math.cos
+import kotlin.math.sin
 import com.example.animation_engine.LipSyncFrame
 import com.example.animation_engine.LipSyncViseme
 import com.example.anya_companion.AnyaPoseKey
 import com.example.anya_companion.CompanionPreviewMode
+import com.example.ui.overlay.OverlayControlCard
 import com.example.ui.theme.AmberSignal
 import com.example.ui.theme.AnyaRose
 import com.example.ui.theme.ElectricBlue
@@ -88,8 +134,12 @@ import com.example.ui.theme.SurfaceObsidian
 import com.example.ui.voice.DismissibleBanner
 import com.example.ui.voice.EnglishVoiceUiState
 import com.example.ui.voice.StatusChip
+import com.example.core.OwnerFingerprintGuard
+import com.example.core.OwnerGuardStatus
 import com.example.voice_engine.AnyaEmotion
+import com.example.voice_engine.AnyaWakeWordController
 import com.example.voice_engine.VoicePlaybackState
+import com.example.voice_engine.VoiceWakeState
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -100,6 +150,14 @@ fun AnyaCompanionTab(
     lipSyncFrame: LipSyncFrame,
     onPreviewEmotion: (AnyaEmotion) -> Unit,
     onPatAnya: () -> Unit,
+    onHitSprite: (normX: Float, normY: Float) -> Unit,
+    onHitZoneDirect: (AnyaHitZone, Int) -> Unit,
+    onHeavyShake: () -> Unit,
+    onVisibilityCommand: (AnyaVisibilityCommand) -> Unit,
+    onToggleAutoMood: (Boolean) -> Unit,
+    onDragBehaviorChange: (AnyaDragBehavior) -> Unit,
+    onAskAnyaChange: (String) -> Unit,
+    onSubmitAskAnya: () -> Unit,
     onSelectPreviewMode: (CompanionPreviewMode) -> Unit,
     onSelectSpecialPose: (AnyaPoseKey) -> Unit,
     onSpeakGreeting: () -> Unit,
@@ -107,12 +165,23 @@ fun AnyaCompanionTab(
     onImportCustomSprite: (AnyaPoseKey, Uri) -> Unit,
     onResetCustomSprites: () -> Unit,
     onDismissBanner: () -> Unit,
+    onTriggerParachuteDrop: (String) -> Unit,
+    onWakeWordStateChange: (VoiceWakeState) -> Unit,
+    onWakeTranscript: (String) -> Unit,
+    onOwnerCheckResult: (OwnerGuardStatus, String) -> Unit,
+    onOwnerNameChange: (String) -> Unit,
+    onSaveOwnerName: () -> Unit,
 ) {
     val activeEmotion = uiState.emotionSnapshot.currentEmotion
-    val activePose = when (uiState.companionPreviewMode) {
-        CompanionPreviewMode.PEEK -> AnyaPoseKey.PEEK_EDGE
-        CompanionPreviewMode.WALK -> AnyaPoseKey.WALK
-        CompanionPreviewMode.LIVE -> uiState.specialPoseOverride ?: AnyaPoseKey.forEmotion(activeEmotion)
+    val activePose = when {
+        uiState.dragBehavior == AnyaDragBehavior.FLYING_LEFT || uiState.dragBehavior == AnyaDragBehavior.FLYING_RIGHT ->
+            AnyaPoseKey.EXCITED
+        uiState.dragBehavior == AnyaDragBehavior.HANGING -> AnyaPoseKey.SURPRISED
+        uiState.dragBehavior == AnyaDragBehavior.CLINGING_LEFT || uiState.dragBehavior == AnyaDragBehavior.CLINGING_RIGHT ->
+            AnyaPoseKey.PEEK_EDGE
+        uiState.companionPreviewMode == CompanionPreviewMode.PEEK -> AnyaPoseKey.PEEK_EDGE
+        uiState.companionPreviewMode == CompanionPreviewMode.WALK -> AnyaPoseKey.WALK
+        else -> uiState.specialPoseOverride ?: AnyaPoseKey.forEmotion(activeEmotion)
     }
 
     var pendingImportPose by remember { mutableStateOf(AnyaPoseKey.NEUTRAL) }
@@ -139,7 +208,7 @@ fun AnyaCompanionTab(
             )
         }
 
-        // Animated Live Companion Stage
+        // Animated Live Interactive Companion Stage (Drag, Hit Zones, Shake FX, Speech Bubble & Ask Bar)
         item {
             AnyaAnimatedStageCard(
                 activePose = activePose,
@@ -148,12 +217,62 @@ fun AnyaCompanionTab(
                 customSpritePaths = uiState.customSpritePaths,
                 lipSyncFrame = lipSyncFrame,
                 isSpeaking = isSpeaking,
+                isCrying = uiState.isCrying,
+                isFainted = uiState.isFainted,
+                isFlightReady = uiState.isFlightReady,
+                isLaunchingRocket = uiState.isLaunchingRocket,
+                isParachuteDropping = uiState.isParachuteDropping,
+                autoLiveMoodEnabled = uiState.autoLiveMoodEnabled,
+                timePeriodLabel = uiState.timePeriodLabel,
+                dragBehavior = uiState.dragBehavior,
+                speechBubbleText = uiState.buddySpeechBubble,
+                askInput = uiState.askAnyaInput,
                 activeVoiceName = uiState.displayedVoiceName,
-                onPatAnya = onPatAnya,
+                onHitSprite = onHitSprite,
+                onToggleAutoMood = onToggleAutoMood,
+                onDragBehaviorChange = onDragBehaviorChange,
+                onAskInputChange = onAskAnyaChange,
+                onSubmitAsk = onSubmitAskAnya,
                 onSelectMode = onSelectPreviewMode,
                 onSpeakClick = onSpeakGreeting,
                 onStopClick = onStopSpeech,
             )
+        }
+
+        // Interactive Buddy Reactions Guide & Sensor Check
+        item {
+            BuddyReactionsCard(
+                lastHitZoneLabel = uiState.lastHitZoneLabel,
+                isCrying = uiState.isCrying,
+                isFainted = uiState.isFainted,
+                isPeeking = uiState.companionPreviewMode == CompanionPreviewMode.PEEK,
+                onTestHitZone = onHitZoneDirect,
+                onTestShakeFaint = onHeavyShake,
+                onVisibilityCommand = onVisibilityCommand,
+            )
+        }
+
+        // Voice Wake ("Call Anya" -> Parachute Drop) & Fingerprint Owner Guard
+        item {
+            VoiceWakeAndGuardCard(
+                wakeWordState = uiState.wakeWordState,
+                lastTranscript = uiState.lastHeardTranscript,
+                ownerGuardStatus = uiState.ownerGuardStatus,
+                ownerGuardNote = uiState.ownerGuardNote,
+                ownerNameInput = uiState.ownerNameInput,
+                savedOwnerName = uiState.savedOwnerName,
+                onOwnerNameChange = onOwnerNameChange,
+                onSaveOwnerName = onSaveOwnerName,
+                onWakeWordStateChange = onWakeWordStateChange,
+                onWakeTranscript = onWakeTranscript,
+                onTriggerParachuteDrop = onTriggerParachuteDrop,
+                onOwnerCheckResult = onOwnerCheckResult,
+            )
+        }
+
+        // Phase 6: Real System WindowManager Overlay & Edge Peek Controls
+        item {
+            OverlayControlCard()
         }
 
         // Real-time Lip-Sync & Viseme Monitor
@@ -416,11 +535,133 @@ fun AnyaCompanionTab(
                     }
                     HonestCheckLine("15 transparent 240×240 RGBA sprites sliced & verified (alpha=True)")
                     HonestCheckLine("Real 16-bit PCM RMS lip-sync active on Gemini TTS & Kokoro/Piper")
-                    HonestCheckLine("Syllable-range fallback lip-sync active on Android Local TTS")
-                    HonestCheckLine("System overlay floating window is held for Phase 6 (in-app preview here)")
+                    HonestCheckLine("Real Accelerometer shake sensor triggers fainted \"STOP!!!\" reaction")
+                    HonestCheckLine("System WindowManager overlay, travel FX & camera blanket peek active")
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BuddyReactionsCard(
+    lastHitZoneLabel: String?,
+    isCrying: Boolean,
+    isFainted: Boolean,
+    isPeeking: Boolean,
+    onTestHitZone: (AnyaHitZone, Int) -> Unit,
+    onTestShakeFaint: () -> Unit,
+    onVisibilityCommand: (AnyaVisibilityCommand) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Outlined.Vibration, contentDescription = null, tint = AnyaRose, modifier = Modifier.size(18.dp))
+                    Text("Live Buddy Reactions", style = MaterialTheme.typography.titleMedium)
+                }
+                StatusChip(
+                    label = when {
+                        isFainted -> "FAINTED"
+                        isCrying -> "CRYING"
+                        isPeeking -> "DND BLANKET"
+                        lastHitZoneLabel != null -> lastHitZoneLabel.uppercase()
+                        else -> "TIME-SYNCED"
+                    },
+                    accent = when {
+                        isFainted -> AmberSignal
+                        isCrying -> ElectricBlueGlow
+                        isPeeking -> AnyaRose
+                        else -> EmeraldSpark
+                    },
+                )
+            }
+            Text(
+                text = "Type \"hide\" or \"don't disturb\" to tuck Anya under a blanket right beside your front camera (say \"come back\" to return). Tap her head, cheeks, tummy, or feet for distinct reactions, or shake your phone hard to make her faint.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    QuickReactionChip(
+                        label = if (isPeeking) "Come Out" else "Hide / DND (Blanket)",
+                        accent = AnyaRose,
+                        testTag = "test_visibility_command",
+                    ) {
+                        onVisibilityCommand(
+                            if (isPeeking) AnyaVisibilityCommand.COME_OUT else AnyaVisibilityCommand.HIDE_CAMERA_PEEK
+                        )
+                    }
+                }
+                item {
+                    QuickReactionChip("Headpat", ElectricBlueGlow, "test_hit_head_soft") {
+                        onTestHitZone(AnyaHitZone.HEAD, 1)
+                    }
+                }
+                item {
+                    QuickReactionChip("Bonk Head (Cry)", Color(0xFFF87171), "test_hit_head_bonk") {
+                        onTestHitZone(AnyaHitZone.HEAD, 2)
+                    }
+                }
+                item {
+                    QuickReactionChip("Pinch Cheek", AnyaRose, "test_hit_cheek") {
+                        onTestHitZone(AnyaHitZone.CHEEK, 1)
+                    }
+                }
+                item {
+                    QuickReactionChip("Tickle", EmeraldSpark, "test_hit_body") {
+                        onTestHitZone(AnyaHitZone.BODY, 1)
+                    }
+                }
+                item {
+                    QuickReactionChip("Trip Feet", AmberSignal, "test_hit_feet") {
+                        onTestHitZone(AnyaHitZone.FEET, 1)
+                    }
+                }
+                item {
+                    QuickReactionChip("Shake Faint!", Color(0xFFF59E0B), "test_shake_faint") {
+                        onTestShakeFaint()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickReactionChip(
+    label: String,
+    accent: Color,
+    testTag: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clickable(onClick = onClick)
+            .testTag(testTag),
+        shape = RoundedCornerShape(12.dp),
+        color = accent.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.5f)),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+        )
     }
 }
 
@@ -432,12 +673,27 @@ private fun AnyaAnimatedStageCard(
     customSpritePaths: Map<AnyaPoseKey, String>,
     lipSyncFrame: LipSyncFrame,
     isSpeaking: Boolean,
+    isCrying: Boolean,
+    isFainted: Boolean,
+    isFlightReady: Boolean,
+    isLaunchingRocket: Boolean,
+    isParachuteDropping: Boolean,
+    autoLiveMoodEnabled: Boolean,
+    timePeriodLabel: String,
+    dragBehavior: AnyaDragBehavior,
+    speechBubbleText: String?,
+    askInput: String,
     activeVoiceName: String,
-    onPatAnya: () -> Unit,
+    onHitSprite: (normX: Float, normY: Float) -> Unit,
+    onToggleAutoMood: (Boolean) -> Unit,
+    onDragBehaviorChange: (AnyaDragBehavior) -> Unit,
+    onAskInputChange: (String) -> Unit,
+    onSubmitAsk: () -> Unit,
     onSelectMode: (CompanionPreviewMode) -> Unit,
     onSpeakClick: () -> Unit,
     onStopClick: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val infinite = rememberInfiniteTransition(label = "anya_stage")
     val idleBobY by infinite.animateFloat(
         initialValue = 0f,
@@ -447,6 +703,24 @@ private fun AnyaAnimatedStageCard(
             repeatMode = RepeatMode.Reverse,
         ),
         label = "idle_bob",
+    )
+    val fxPhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "fx_phase",
+    )
+    val hangSwayDeg by infinite.animateFloat(
+        initialValue = -12f,
+        targetValue = 12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 560, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "hang_sway",
     )
     val walkProgress by infinite.animateFloat(
         initialValue = -1f,
@@ -465,18 +739,42 @@ private fun AnyaAnimatedStageCard(
         lastWalkVal = walkProgress
     }
 
+    val dragOffset = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    var spriteBoxSize by remember { mutableStateOf(IntSize(204, 204)) }
+    var stageSize by remember { mutableStateOf(IntSize(320, 270)) }
+    var lastDragEventMs by remember { mutableLongStateOf(0L) }
+    var isDragging by remember { mutableStateOf(false) }
+
     var patPop by remember { mutableStateOf(false) }
     LaunchedEffect(patPop) {
         if (patPop) {
-            delay(280L)
+            delay(260L)
             patPop = false
         }
     }
 
     val amp = if (isSpeaking) lipSyncFrame.amplitude else 0f
+    val isFlying = dragBehavior == AnyaDragBehavior.FLYING_LEFT || dragBehavior == AnyaDragBehavior.FLYING_RIGHT
+    val isHanging = dragBehavior == AnyaDragBehavior.HANGING
+
+    val targetRotation = when {
+        isFainted && !isDragging -> -68f
+        dragBehavior == AnyaDragBehavior.FLYING_RIGHT -> 20f
+        dragBehavior == AnyaDragBehavior.FLYING_LEFT -> -20f
+        isHanging -> hangSwayDeg
+        dragBehavior == AnyaDragBehavior.CLINGING_LEFT -> 10f
+        dragBehavior == AnyaDragBehavior.CLINGING_RIGHT -> -10f
+        else -> 0f
+    }
+    val animRotation by animateFloatAsState(
+        targetValue = targetRotation,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
+        label = "anya_rotation",
+    )
     val talkScaleY by animateFloatAsState(
         targetValue = when {
             patPop -> 1.12f
+            isHanging -> 1.07f
             isSpeaking -> 1f + amp * 0.09f
             else -> 1f
         },
@@ -486,6 +784,7 @@ private fun AnyaAnimatedStageCard(
     val talkScaleX by animateFloatAsState(
         targetValue = when {
             patPop -> 0.94f
+            isHanging -> 0.94f
             isSpeaking -> 1f - amp * 0.04f
             else -> 1f
         },
@@ -494,15 +793,43 @@ private fun AnyaAnimatedStageCard(
     )
 
     val isPeek = previewMode == CompanionPreviewMode.PEEK || activePose == AnyaPoseKey.PEEK_EDGE
-    val isWalk = previewMode == CompanionPreviewMode.WALK || activePose == AnyaPoseKey.WALK
+    val isWalk = (previewMode == CompanionPreviewMode.WALK || activePose == AnyaPoseKey.WALK) && !isDragging && !isFlightReady
+    val rocketLiftY by animateFloatAsState(
+        targetValue = if (isLaunchingRocket) -260f else 0f,
+        animationSpec = tween(durationMillis = if (isLaunchingRocket) 1200 else 650, easing = FastOutSlowInEasing),
+        label = "rocket_lift_y",
+    )
+    val parachuteDropY by animateFloatAsState(
+        targetValue = if (isParachuteDropping) 0f else 0f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 200f),
+        label = "parachute_drop_y",
+    )
+    var parachuteEntryOffset by remember { mutableStateOf(0f) }
+    LaunchedEffect(isParachuteDropping) {
+        if (isParachuteDropping) {
+            parachuteEntryOffset = -170f
+            androidx.compose.animation.core.animate(
+                initialValue = -170f,
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            ) { value, _ -> parachuteEntryOffset = value }
+        } else {
+            parachuteEntryOffset = 0f
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(26.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
-            width = if (isSpeaking) 1.5.dp else 1.dp,
-            color = if (isSpeaking) AnyaRose.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant,
+            width = if (isSpeaking || isFainted || isCrying) 1.5.dp else 1.dp,
+            color = when {
+                isFainted -> AmberSignal.copy(alpha = 0.8f)
+                isCrying -> ElectricBlueGlow.copy(alpha = 0.8f)
+                isSpeaking -> AnyaRose.copy(alpha = 0.7f)
+                else -> MaterialTheme.colorScheme.outlineVariant
+            },
         ),
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -540,33 +867,61 @@ private fun AnyaAnimatedStageCard(
 
             Spacer(Modifier.height(14.dp))
 
-            // Interactive Stage Canvas
+            // Interactive Draggable & Zone-Aware Stage Canvas
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(258.dp)
+                    .height(290.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
                                 ElectricBlue.copy(alpha = 0.14f + amp * 0.14f),
-                                AnyaRose.copy(alpha = if (isSpeaking) 0.16f + amp * 0.14f else 0.06f),
+                                AnyaRose.copy(alpha = if (isSpeaking) 0.18f + amp * 0.14f else 0.06f),
                                 SurfaceObsidian,
                             )
                         )
                     )
-                    .clickable {
-                        patPop = true
-                        onPatAnya()
-                    }
+                    .onSizeChanged { stageSize = it }
                     .testTag("anya_interactive_stage"),
-                contentAlignment = if (isPeek) Alignment.BottomCenter else Alignment.Center,
+                contentAlignment = if (isPeek && !isDragging) Alignment.TopCenter else Alignment.Center,
             ) {
+                // Front-camera punch-hole visual indicator when Anya hides beside the camera!
+                if (isPeek && !isDragging) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp)
+                            .size(width = 16.dp, height = 16.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF020617))
+                    )
+                }
                 val maxTravelPx = with(androidx.compose.ui.platform.LocalDensity.current) {
                     ((maxWidth - 190.dp) / 2f).coerceAtLeast(0.dp).toPx()
                 }
 
-                // Top status chips
+                // Sweeping Wind Streaks when Flying
+                if (isFlying) {
+                    val flyingRight = dragBehavior == AnyaDragBehavior.FLYING_RIGHT
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        for (i in 0..4) {
+                            val progress = (fxPhase + i * 0.21f) % 1f
+                            val y = size.height * (0.18f + i * 0.16f)
+                            val xStart = if (flyingRight) size.width * (1f - progress) else size.width * progress
+                            val len = size.width * 0.22f
+                            drawLine(
+                                color = ElectricBlueGlow.copy(alpha = (1f - progress) * 0.55f),
+                                start = Offset(xStart, y),
+                                end = Offset(if (flyingRight) xStart - len else xStart + len, y),
+                                strokeWidth = 4f,
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                }
+
+                // Top status chips (including Auto Live Mood toggle!)
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -576,35 +931,58 @@ private fun AnyaAnimatedStageCard(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     StatusChip(
-                        label = if (isSpeaking) "SPEAKING · ${lipSyncFrame.viseme.label.uppercase()}" else activePose.label.uppercase(),
-                        accent = if (isSpeaking) AnyaRose else EmeraldSpark,
+                        label = when {
+                            isParachuteDropping -> "PARACHUTE DROP!"
+                            isLaunchingRocket -> "BLAST OFF!"
+                            isFlightReady -> "ROCKET READY"
+                            isFainted -> "FAINTED · DIZZY"
+                            isCrying -> "CRYING"
+                            isDragging -> dragBehavior.badge
+                            isSpeaking -> "SPEAKING · ${lipSyncFrame.viseme.label.uppercase()}"
+                            else -> activePose.label.uppercase()
+                        },
+                        accent = when {
+                            isParachuteDropping -> ElectricBlueGlow
+                            isLaunchingRocket -> AmberSignal
+                            isFlightReady -> AnyaRose
+                            isFainted -> AmberSignal
+                            isCrying -> ElectricBlueGlow
+                            isDragging -> AnyaRose
+                            isSpeaking -> AnyaRose
+                            else -> EmeraldSpark
+                        },
                     )
                     Surface(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onToggleAutoMood(!autoLiveMoodEnabled) }
+                            .testTag("toggle_auto_mood_chip"),
                         shape = RoundedCornerShape(999.dp),
-                        color = SurfaceObsidian.copy(alpha = 0.72f),
+                        color = if (autoLiveMoodEnabled) EmeraldSpark.copy(alpha = 0.2f) else SurfaceObsidian.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, if (autoLiveMoodEnabled) EmeraldSpark.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.TouchApp,
-                                contentDescription = null,
-                                tint = ElectricBlueGlow,
+                                imageVector = Icons.Outlined.Psychology,
+                                contentDescription = "Toggle auto live mood",
+                                tint = if (autoLiveMoodEnabled) EmeraldSpark else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(13.dp),
                             )
                             Text(
-                                text = "TAP",
+                                text = if (autoLiveMoodEnabled) "AUTO · ${timePeriodLabel.uppercase()}" else "MANUAL",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = ElectricBlueGlow,
+                                color = if (autoLiveMoodEnabled) EmeraldSpark else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 }
 
                 // Glowing ground halo
-                if (!isPeek) {
+                if (!isPeek && !isDragging) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -617,55 +995,401 @@ private fun AnyaAnimatedStageCard(
                     )
                 }
 
-                // Animated Transparent Anya Sprite
+                // Animated Draggable Transparent Anya Sprite + Speech Bubble + Tear/Star FX
                 Box(
                     modifier = Modifier
                         .offset {
-                            val xPx = if (isWalk) (walkProgress * maxTravelPx).roundToInt() else 0
-                            val yPx = if (isPeek) {
+                            val walkX = if (isWalk) (walkProgress * maxTravelPx).roundToInt() else 0
+                            val bobY = if (isPeek || isDragging || isFainted) {
                                 (if (isSpeaking) -(amp * 14f) else 0f).roundToInt()
+                            } else if (isFlightReady && !isLaunchingRocket) {
+                                (sin(fxPhase * Math.PI * 6.0).toFloat() * 3f).roundToInt()
                             } else {
                                 (idleBobY - amp * 20f).roundToInt()
                             }
-                            IntOffset(xPx, yPx)
+                            IntOffset(
+                                x = walkX + dragOffset.value.x.roundToInt() + if (isParachuteDropping) (sin(fxPhase * Math.PI * 2.0) * 18.0).roundToInt() else 0,
+                                y = bobY + dragOffset.value.y.roundToInt() + rocketLiftY.roundToInt() + parachuteEntryOffset.roundToInt() + parachuteDropY.roundToInt(),
+                            )
                         }
-                        .graphicsLayer {
-                            scaleX = talkScaleX * if (isWalk && !walkFacingRight.value) -1f else 1f
-                            scaleY = talkScaleY
-                        }
-                        .padding(bottom = if (isPeek) 0.dp else 14.dp),
+                        .padding(bottom = if (isPeek && !isDragging) 0.dp else 10.dp),
                     contentAlignment = Alignment.BottomCenter,
                 ) {
-                    AnimatedContent(
-                        targetState = activePose,
-                        transitionSpec = {
-                            (fadeIn(tween(180)) + scaleIn(initialScale = 0.90f, animationSpec = tween(220)))
-                                .togetherWith(fadeOut(tween(140)))
-                        },
-                        label = "anya_pose_switch",
-                    ) { pose ->
-                        AnyaSpriteImage(
-                            poseKey = pose,
-                            customSpritePaths = customSpritePaths,
-                            contentDescription = "Anya ${pose.label} animated sprite",
-                            modifier = Modifier.size(if (isPeek) 216.dp else 204.dp),
-                        )
+                    // Live Speech Bubble above Anya
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !speechBubbleText.isNullOrBlank(),
+                        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.85f),
+                        exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.85f),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .offset(y = (-42).dp),
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = SurfaceObsidian.copy(alpha = 0.94f),
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    isFainted -> AmberSignal
+                                    isCrying -> ElectricBlueGlow
+                                    else -> AnyaRose
+                                },
+                            ),
+                        ) {
+                            Text(
+                                text = speechBubbleText.orEmpty(),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(if (isPeek && !isDragging) 208.dp else 196.dp)
+                            .onSizeChanged { spriteBoxSize = it }
+                            .pointerInput(Unit) {
+                                detectTapGestures { offset ->
+                                    patPop = true
+                                    val nx = (offset.x / spriteBoxSize.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    val ny = (offset.y / spriteBoxSize.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    onHitSprite(nx, ny)
+                                }
+                            }
+                            .pointerInput(Unit) {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        isDragging = true
+                                        lastDragEventMs = System.currentTimeMillis()
+                                    },
+                                    onDragEnd = {
+                                        isDragging = false
+                                        onDragBehaviorChange(AnyaDragBehavior.IDLE)
+                                        scope.launch {
+                                            dragOffset.animateTo(
+                                                Offset.Zero,
+                                                animationSpec = spring(dampingRatio = 0.58f, stiffness = 280f),
+                                            )
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        isDragging = false
+                                        onDragBehaviorChange(AnyaDragBehavior.IDLE)
+                                        scope.launch {
+                                            dragOffset.animateTo(Offset.Zero)
+                                        }
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        val now = System.currentTimeMillis()
+                                        val dtSec = ((now - lastDragEventMs).coerceAtLeast(8L)) / 1000f
+                                        lastDragEventMs = now
+                                        val vx = dragAmount.x / dtSec
+                                        val vy = dragAmount.y / dtSec
+                                        val maxX = (stageSize.width * 0.42f).coerceAtLeast(40f)
+                                        val maxY = (stageSize.height * 0.34f).coerceAtLeast(30f)
+                                        val nextX = (dragOffset.value.x + dragAmount.x).coerceIn(-maxX, maxX)
+                                        val nextY = (dragOffset.value.y + dragAmount.y).coerceIn(-maxY, maxY)
+                                        scope.launch { dragOffset.snapTo(Offset(nextX, nextY)) }
+
+                                        val behavior = AnyaBuddyBrain.classifyDragBehavior(
+                                            velocityX = vx,
+                                            velocityY = vy,
+                                            nearTop = nextY <= -maxY * 0.65f,
+                                            nearLeftEdge = nextX <= -maxX * 0.85f,
+                                            nearRightEdge = nextX >= maxX * 0.85f,
+                                        )
+                                        onDragBehaviorChange(behavior)
+                                    },
+                                )
+                            }
+                            .graphicsLayer {
+                                rotationZ = animRotation
+                                val flip = when {
+                                    dragBehavior == AnyaDragBehavior.FLYING_LEFT || dragBehavior == AnyaDragBehavior.CLINGING_LEFT -> -1f
+                                    isWalk && !walkFacingRight.value -> -1f
+                                    else -> 1f
+                                }
+                                scaleX = talkScaleX * flip
+                                scaleY = talkScaleY
+                            },
+                    ) {
+                        AnimatedContent(
+                            targetState = activePose,
+                            transitionSpec = {
+                                (fadeIn(tween(180)) + scaleIn(initialScale = 0.90f, animationSpec = tween(220)))
+                                    .togetherWith(fadeOut(tween(140)))
+                            },
+                            label = "anya_pose_switch",
+                        ) { pose ->
+                            AnyaSpriteImage(
+                                poseKey = pose,
+                                customSpritePaths = customSpritePaths,
+                                contentDescription = "Anya ${pose.label} interactive sprite",
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        // Real-time Tear Drops, Dizzy Stars, Parachute Canopy, Space Helmet / Rocket Pod & Cozy Camera Blanket Canvas FX
+                        if (isCrying || isFainted || isFlightReady || isLaunchingRocket || isParachuteDropping || (isPeek && !isDragging)) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                if (isParachuteDropping) {
+                                    val w = size.width
+                                    val h = size.height
+                                    val cx = w * 0.5f
+                                    // Suspension strings
+                                    drawLine(Color.White.copy(alpha = 0.85f), Offset(cx - w * 0.34f, h * 0.04f), Offset(cx - w * 0.14f, h * 0.36f), strokeWidth = 3f)
+                                    drawLine(Color.White.copy(alpha = 0.85f), Offset(cx, h * 0.00f), Offset(cx, h * 0.34f), strokeWidth = 3f)
+                                    drawLine(Color.White.copy(alpha = 0.85f), Offset(cx + w * 0.34f, h * 0.04f), Offset(cx + w * 0.14f, h * 0.36f), strokeWidth = 3f)
+                                    // Parachute canopy dome
+                                    val canopy = Path().apply {
+                                        moveTo(cx - w * 0.38f, h * 0.06f)
+                                        quadraticTo(cx, -h * 0.24f, cx + w * 0.38f, h * 0.06f)
+                                        quadraticTo(cx + w * 0.19f, h * 0.01f, cx, h * 0.06f)
+                                        quadraticTo(cx - w * 0.19f, h * 0.01f, cx - w * 0.38f, h * 0.06f)
+                                        close()
+                                    }
+                                    drawPath(canopy, color = AnyaRose)
+                                    drawPath(canopy, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 4f))
+                                }
+                                if (isFlightReady || isLaunchingRocket) {
+                                    val w = size.width
+                                    val h = size.height
+                                    val cx = w * 0.5f
+
+                                    // Space helmet bubble dome & glossy visor reflection
+                                    drawCircle(
+                                        color = ElectricBlueGlow.copy(alpha = 0.22f),
+                                        radius = w * 0.27f,
+                                        center = Offset(cx, h * 0.30f),
+                                    )
+                                    drawCircle(
+                                        color = ElectricBlueGlow.copy(alpha = 0.90f),
+                                        radius = w * 0.27f,
+                                        center = Offset(cx, h * 0.30f),
+                                        style = Stroke(width = 6f),
+                                    )
+                                    drawArc(
+                                        color = Color.White.copy(alpha = 0.72f),
+                                        startAngle = 205f,
+                                        sweepAngle = 56f,
+                                        useCenter = false,
+                                        topLeft = Offset(cx - w * 0.20f, h * 0.11f),
+                                        size = androidx.compose.ui.geometry.Size(w * 0.40f, w * 0.40f),
+                                        style = Stroke(width = 6f, cap = StrokeCap.Round),
+                                    )
+
+                                    // Rocket pod body & fins around lower half
+                                    val bodyPath = Path().apply {
+                                        moveTo(cx - w * 0.22f, h * 0.62f)
+                                        lineTo(cx + w * 0.22f, h * 0.62f)
+                                        lineTo(cx + w * 0.16f, h * 0.87f)
+                                        lineTo(cx - w * 0.16f, h * 0.87f)
+                                        close()
+                                    }
+                                    drawPath(path = bodyPath, color = Color(0xFFECEFF4))
+                                    drawPath(
+                                        path = bodyPath,
+                                        color = AnyaRose,
+                                        style = Stroke(width = 4f),
+                                    )
+                                    val leftFin = Path().apply {
+                                        moveTo(cx - w * 0.18f, h * 0.74f)
+                                        lineTo(cx - w * 0.30f, h * 0.89f)
+                                        lineTo(cx - w * 0.16f, h * 0.86f)
+                                        close()
+                                    }
+                                    val rightFin = Path().apply {
+                                        moveTo(cx + w * 0.18f, h * 0.74f)
+                                        lineTo(cx + w * 0.30f, h * 0.89f)
+                                        lineTo(cx + w * 0.16f, h * 0.86f)
+                                        close()
+                                    }
+                                    drawPath(path = leftFin, color = AnyaRose)
+                                    drawPath(path = rightFin, color = AnyaRose)
+
+                                    if (isLaunchingRocket) {
+                                        // Roaring orange + yellow rocket flame!
+                                        val flicker = 0.08f + (fxPhase * 0.09f)
+                                        val flameOuter = Path().apply {
+                                            moveTo(cx - w * 0.11f, h * 0.87f)
+                                            lineTo(cx, h * (0.98f + flicker))
+                                            lineTo(cx + w * 0.11f, h * 0.87f)
+                                            close()
+                                        }
+                                        val flameInner = Path().apply {
+                                            moveTo(cx - w * 0.06f, h * 0.87f)
+                                            lineTo(cx, h * (0.93f + flicker * 0.6f))
+                                            lineTo(cx + w * 0.06f, h * 0.87f)
+                                            close()
+                                        }
+                                        drawPath(path = flameOuter, color = Color(0xFFFF6B00))
+                                        drawPath(path = flameInner, color = Color(0xFFFFE066))
+                                    } else {
+                                        // Soft white steam puffs curling off launch pad
+                                        for (i in 0..2) {
+                                            val p = (fxPhase + i * 0.33f) % 1f
+                                            val side = if (i % 2 == 0) -1f else 1f
+                                            drawCircle(
+                                                color = Color.White.copy(alpha = (1f - p) * 0.55f),
+                                                radius = w * (0.045f + p * 0.045f),
+                                                center = Offset(
+                                                    cx + side * w * (0.10f + p * 0.18f),
+                                                    h * (0.90f - p * 0.04f),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (isPeek && !isDragging) {
+                                    val w = size.width
+                                    val h = size.height
+                                    val quiltPath = Path().apply {
+                                        moveTo(0f, h * 0.62f)
+                                        quadraticTo(w * 0.5f, h * 0.44f, w, h * 0.62f)
+                                        lineTo(w, h)
+                                        lineTo(0f, h)
+                                        close()
+                                    }
+                                    drawPath(path = quiltPath, color = Color(0xF01E294E))
+
+                                    val foldLine = Path().apply {
+                                        moveTo(0f, h * 0.62f)
+                                        quadraticTo(w * 0.5f, h * 0.44f, w, h * 0.62f)
+                                    }
+                                    drawPath(
+                                        path = foldLine,
+                                        color = Color(0xE0384A82),
+                                        style = Stroke(width = 8f, cap = StrokeCap.Round),
+                                    )
+
+                                    val pinkStitch = Path().apply {
+                                        moveTo(w * 0.08f, h * 0.67f)
+                                        quadraticTo(w * 0.5f, h * 0.52f, w * 0.92f, h * 0.67f)
+                                    }
+                                    drawPath(
+                                        path = pinkStitch,
+                                        color = AnyaRose.copy(alpha = 0.85f),
+                                        style = Stroke(width = 5f, cap = StrokeCap.Round),
+                                    )
+
+                                    // Cute embroidered stars on the blanket
+                                    drawCircle(AmberSignal, radius = w * 0.025f, center = Offset(w * 0.24f, h * 0.78f))
+                                    drawCircle(AmberSignal, radius = w * 0.025f, center = Offset(w * 0.76f, h * 0.78f))
+                                    drawCircle(ElectricBlueGlow, radius = w * 0.022f, center = Offset(w * 0.5f, h * 0.84f))
+                                }
+                                if (isCrying) {
+                                    for (i in 0..3) {
+                                        val p = (fxPhase + i * 0.25f) % 1f
+                                        val leftSide = i % 2 == 0
+                                        val x = size.width * (if (leftSide) 0.34f else 0.66f) + (if (leftSide) -p else p) * (size.width * 0.08f)
+                                        val y = size.height * 0.42f + p * (size.height * 0.38f)
+                                        drawCircle(
+                                            color = ElectricBlueGlow.copy(alpha = (1f - p) * 0.95f),
+                                            radius = (size.width * 0.04f) * (1f - p * 0.35f),
+                                            center = Offset(x, y),
+                                        )
+                                    }
+                                }
+                                if (isFainted) {
+                                    val cx = size.width * 0.5f
+                                    val cy = size.height * 0.18f
+                                    val rx = size.width * 0.28f
+                                    val ry = size.height * 0.08f
+                                    for (i in 0..2) {
+                                        val angle = fxPhase * Math.PI * 2.0 + (i * Math.PI * 2.0 / 3.0)
+                                        val sx = cx + (cos(angle) * rx).toFloat()
+                                        val sy = cy + (sin(angle) * ry).toFloat()
+                                        drawCircle(
+                                            color = AmberSignal,
+                                            radius = size.width * 0.045f,
+                                            center = Offset(sx, sy),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                // Peek edge divider line to simulate screen bezel
-                if (isPeek) {
-                    Box(
+                // Subtle bottom drag hint pill
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = SurfaceObsidian.copy(alpha = 0.68f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.TouchApp,
+                            contentDescription = null,
+                            tint = ElectricBlueGlow,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Text("TAP / DRAG", style = MaterialTheme.typography.labelSmall, color = ElectricBlueGlow)
+                    }
+                }
+
+                if (isPeek && !isDragging) {
+                    Text(
+                        text = "Peeking from camera blanket · say \"come out\"",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ElectricBlueGlow.copy(alpha = 0.85f),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .background(ElectricBlueGlow.copy(alpha = 0.7f))
+                            .padding(bottom = 12.dp),
                     )
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
+
+            // Quick "Ask Anya" prompt bar so asking makes the sprite talk directly!
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = askInput,
+                    onValueChange = onAskInputChange,
+                    placeholder = { Text("Ask Anya anything...") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("ask_anya_input"),
+                )
+                IconButton(
+                    onClick = onSubmitAsk,
+                    enabled = askInput.isNotBlank(),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .background(
+                            color = if (askInput.isNotBlank()) AnyaRose else MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(14.dp),
+                        )
+                        .testTag("ask_anya_send_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.Send,
+                        contentDescription = "Ask Anya",
+                        tint = if (askInput.isNotBlank()) SurfaceObsidian else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             // Voice label + Speak/Stop controls
             Row(
@@ -853,6 +1577,279 @@ private fun LipSyncMonitorCard(
                             )
                         )
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceWakeAndGuardCard(
+    wakeWordState: VoiceWakeState,
+    lastTranscript: String,
+    ownerGuardStatus: OwnerGuardStatus,
+    ownerGuardNote: String,
+    ownerNameInput: String,
+    savedOwnerName: String,
+    onOwnerNameChange: (String) -> Unit,
+    onSaveOwnerName: () -> Unit,
+    onWakeWordStateChange: (VoiceWakeState) -> Unit,
+    onWakeTranscript: (String) -> Unit,
+    onTriggerParachuteDrop: (String) -> Unit,
+    onOwnerCheckResult: (OwnerGuardStatus, String) -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var micGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var listenWanted by remember { mutableStateOf(false) }
+
+    val wakeController = remember(context) {
+        AnyaWakeWordController(
+            context = context,
+            onWakeWordDetected = { heard -> onTriggerParachuteDrop(heard) },
+            onTranscriptUpdate = onWakeTranscript,
+            onStateChange = onWakeWordStateChange,
+        )
+    }
+
+    val micLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        micGranted = granted
+        if (granted) {
+            listenWanted = true
+            wakeController.start()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, wakeController, listenWanted, micGranted) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    if (listenWanted && micGranted) wakeController.start()
+                }
+                Lifecycle.Event.ON_PAUSE -> wakeController.stop()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            wakeController.stop()
+        }
+    }
+
+    val isListening = wakeWordState == VoiceWakeState.LISTENING || wakeWordState == VoiceWakeState.TRIGGERED
+    val (bioReady, bioAvailability) = remember(context) { OwnerFingerprintGuard.availabilityMessage(context) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            when {
+                ownerGuardStatus == OwnerGuardStatus.INTRUDER_ALERT -> Color(0xFFF87171)
+                isListening -> ElectricBlueGlow
+                else -> MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(Icons.Outlined.Fingerprint, contentDescription = null, tint = ElectricBlueGlow, modifier = Modifier.size(18.dp))
+                    Text("Call \"Anya\" & Fingerprint Guard", style = MaterialTheme.typography.titleMedium)
+                }
+                StatusChip(
+                    label = if (ownerGuardStatus != OwnerGuardStatus.IDLE) ownerGuardStatus.badge else wakeWordState.badge,
+                    accent = when {
+                        ownerGuardStatus == OwnerGuardStatus.INTRUDER_ALERT -> Color(0xFFF87171)
+                        ownerGuardStatus == OwnerGuardStatus.VERIFIED_OWNER -> EmeraldSpark
+                        isListening -> ElectricBlueGlow
+                        else -> AmberSignal
+                    },
+                )
+            }
+            Text(
+                text = "Say \"Anya\" while listening is ON so she drops in with a parachute! Android limits mic wake-word to foreground listening (no screen-off hotword for 3rd-party apps).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (lastTranscript.isNotBlank()) {
+                Text(
+                    text = "Heard: \"$lastTranscript\"",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ElectricBlueGlow,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        if (!micGranted) {
+                            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else if (listenWanted) {
+                            listenWanted = false
+                            wakeController.stop()
+                        } else {
+                            listenWanted = true
+                            wakeController.start()
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("toggle_wake_word_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (listenWanted && isListening) AnyaRose else ElectricBlueGlow,
+                        contentColor = SurfaceObsidian,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = if (listenWanted && isListening) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (listenWanted && isListening) "Listening..." else "Listen for \"Anya\"", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { onTriggerParachuteDrop("Anya") },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("test_parachute_drop_button"),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("Drop 🪂", maxLines = 1)
+                }
+            }
+
+            // Main User Name Personalization
+            val cleanedSaved = OwnerFingerprintGuard.normalizeOwnerName(savedOwnerName)
+            val cleanedInput = OwnerFingerprintGuard.normalizeOwnerName(ownerNameInput)
+            val hasUnsavedOwnerName = cleanedInput != cleanedSaved
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = ownerNameInput,
+                    onValueChange = onOwnerNameChange,
+                    label = { Text("Your Name (Main User)") },
+                    placeholder = { Text("e.g. Alex") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.Person,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { onSaveOwnerName() }),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("owner_name_input"),
+                )
+                Button(
+                    onClick = onSaveOwnerName,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("save_owner_name_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (hasUnsavedOwnerName || cleanedSaved.isEmpty()) ElectricBlueGlow else EmeraldSpark,
+                        contentColor = SurfaceObsidian,
+                    ),
+                ) {
+                    Text(
+                        text = if (!hasUnsavedOwnerName && cleanedSaved.isNotEmpty()) "Saved" else "Save",
+                        maxLines = 1,
+                    )
+                }
+            }
+            Text(
+                text = if (cleanedSaved.isNotEmpty()) {
+                    "Anya will call you $cleanedSaved on unlock/parachute drop and ask \"Where is $cleanedSaved?!\" on stranger alerts."
+                } else {
+                    "Enter your name so Anya calls you by name instead of \"main user\"."
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (cleanedSaved.isNotEmpty()) EmeraldSpark else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            // Fingerprint Owner Verification Row
+            Text(
+                text = if (ownerGuardNote.isNotBlank()) ownerGuardNote else "$bioAvailability Note: Android only checks if a touch matches any enrolled fingerprint (not which finger).",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (ownerGuardStatus == OwnerGuardStatus.INTRUDER_ALERT) Color(0xFFF87171) else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        val activity = context as? FragmentActivity
+                        if (activity != null) {
+                            OwnerFingerprintGuard.promptOwnerCheck(
+                                activity = activity,
+                                ownerName = cleanedSaved.ifBlank { cleanedInput },
+                                onResult = onOwnerCheckResult,
+                            )
+                        } else {
+                            onOwnerCheckResult(OwnerGuardStatus.UNAVAILABLE, "Biometric prompt requires an active screen.")
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("verify_owner_fingerprint_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (bioReady) EmeraldSpark else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (bioReady) SurfaceObsidian else MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                ) {
+                    Icon(Icons.Outlined.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Fingerprint Check", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = {
+                        onOwnerCheckResult(
+                            OwnerGuardStatus.INTRUDER_ALERT,
+                            "Unrecognized user check triggered!",
+                        )
+                    },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("test_stranger_alert_button"),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Outlined.PersonOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Stranger?", maxLines = 1)
+                }
             }
         }
     }

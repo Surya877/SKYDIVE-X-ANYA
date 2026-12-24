@@ -16,6 +16,11 @@ import com.example.ai_engine.AiBackendMode
 import com.example.ai_engine.AiProviderSettings
 import com.example.ai_engine.AiProviderSettingsStore
 import com.example.ai_engine.SkydiveBrainClient
+import com.example.anya_companion.AnyaBuddyBrain
+import com.example.anya_companion.AnyaFlightCommand
+import com.example.anya_companion.AnyaTravelPlanner
+import com.example.anya_companion.AnyaVisibilityCommand
+import com.example.overlay_engine.AnyaOverlayStateBus
 import com.example.voice_engine.AnyaEmotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +59,7 @@ class SkydiveAgentViewModel(
     private val brainClient = SkydiveBrainClient()
     private val logIdSeq = AtomicLong(1L)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private var lastCapturedVideo: SkydiveAccessibilityService.CapturedVideoContext? = null
 
     val isAccessibilityConnected: StateFlow<Boolean> = SkydiveAccessibilityService.isConnected
     val activePackage: StateFlow<String> = SkydiveAccessibilityService.activePackage
@@ -62,6 +68,8 @@ class SkydiveAgentViewModel(
     val uiState: StateFlow<SkydiveUiState> = _uiState.asStateFlow()
 
     var speakCallback: ((text: String, emotion: AnyaEmotion) -> Unit)? = null
+    var visibilityCommandCallback: ((AnyaVisibilityCommand) -> Boolean)? = null
+    var flightCommandCallback: ((AnyaFlightCommand) -> Boolean)? = null
 
     init {
         viewModelScope.launch {
@@ -77,7 +85,7 @@ class SkydiveAgentViewModel(
             _uiState.update {
                 it.copy(
                     settings = updated,
-                    statusBanner = "Switched SKYDIVE brain to ${mode.label}.",
+                    statusBanner = "Switched ANYADIVE brain to ${mode.label}.",
                     errorMessage = null,
                 )
             }
@@ -140,7 +148,52 @@ class SkydiveAgentViewModel(
     fun submitCommand(overrideText: String? = null) {
         val goal = (overrideText ?: _uiState.value.commandInput).trim()
         if (goal.isEmpty()) return
+        val visCmd = AnyaBuddyBrain.parseVisibilityCommand(goal)
+        if (visCmd != AnyaVisibilityCommand.NONE && visibilityCommandCallback?.invoke(visCmd) == true) {
+            appendLog(
+                SkydiveLogStatus.EXECUTED,
+                if (visCmd == AnyaVisibilityCommand.HIDE_CAMERA_PEEK) {
+                    "Entered Camera Blanket Peek (Do Not Disturb)"
+                } else {
+                    "Exited Peek Mode — Anya came back out"
+                },
+            )
+            _uiState.update {
+                it.copy(
+                    commandInput = if (overrideText == null) "" else it.commandInput,
+                    statusBanner = if (visCmd == AnyaVisibilityCommand.HIDE_CAMERA_PEEK) {
+                        "Shhh... Anya is hiding under her blanket near your camera."
+                    } else {
+                        "Anya is back out!"
+                    },
+                )
+            }
+            return
+        }
+        val flightCmd = AnyaTravelPlanner.parseFlightCommand(goal)
+        if (flightCmd != AnyaFlightCommand.NONE && flightCommandCallback?.invoke(flightCmd) == true) {
+            appendLog(
+                SkydiveLogStatus.EXECUTED,
+                if (flightCmd == AnyaFlightCommand.PREPARE_FLIGHT) {
+                    "Anya suited up & hopped into her rocket (waiting for 3 2 1!)"
+                } else {
+                    "3... 2... 1... Anya blasted off in her rocket!"
+                },
+            )
+            _uiState.update {
+                it.copy(
+                    commandInput = if (overrideText == null) "" else it.commandInput,
+                    statusBanner = if (flightCmd == AnyaFlightCommand.PREPARE_FLIGHT) {
+                        "Space suit ON! Sitting in rocket — say \"3 2 1\" to blast off!"
+                    } else {
+                        "LIFTOFF!! Anya launched straight into space!"
+                    },
+                )
+            }
+            return
+        }
         SkydiveAccessibilityService.clearEmergencyStop()
+        lastCapturedVideo = null
         viewModelScope.launch {
             val service = SkydiveAccessibilityService.instance
             val screenSummary = service?.dumpCompactScreenSummary() ?: "AccessibilityService not enabled (planning in preview-safe mode)."
@@ -213,7 +266,11 @@ class SkydiveAgentViewModel(
                     return
                 }
                 SkydiveRiskLevel.SAFE -> {
-                    runSingleStep(step)
+                    val shouldContinue = runSingleStep(step)
+                    if (!shouldContinue) {
+                        _uiState.update { it.copy(isExecuting = false, pendingConfirmStep = null, remainingSteps = emptyList()) }
+                        return
+                    }
                     delay(280L)
                 }
             }
@@ -245,18 +302,115 @@ class SkydiveAgentViewModel(
         speakCallback?.invoke("Okay! I skipped that step safely.", AnyaEmotion.NEUTRAL)
     }
 
-    private fun runSingleStep(step: SkydiveActionStep) {
+    private suspend fun runSingleStep(step: SkydiveActionStep): Boolean {
         if (step.type == SkydiveActionType.SPEAK_ONLY) {
             appendLog(SkydiveLogStatus.EXECUTED, "Spoke reply (no screen action needed)")
-            return
+            return true
+        }
+        val appCtx = getApplication<Application>()
+        if (step.type == SkydiveActionType.OPEN_APP) {
+            val ok = SkydiveAccessibilityService.launchAppWithContext(appCtx, step.target)
+            appendLog(
+                if (ok) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
+                "${if (ok) "Done" else "Could not find app"}: ${step.description}",
+            )
+            return true
+        }
+        if (step.type == SkydiveActionType.OPEN_URL) {
+            val ok = SkydiveAccessibilityService.openUrlWithContext(appCtx, step.value, step.target)
+            appendLog(
+                if (ok) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
+                "${if (ok) "Done" else "Could not open URL"}: ${step.description}",
+            )
+            return true
+        }
+        if (step.type == SkydiveActionType.WAIT_MS) {
+            delay((step.value.toLongOrNull() ?: 500L).coerceIn(100L, 4500L))
+            return true
+        }
+        if (step.type == SkydiveActionType.FACT_CHECK_IN_CHROME) {
+            val video = lastCapturedVideo
+            val queryTitle = video?.title?.takeIf { it.isNotBlank() } ?: step.value.trim()
+            if (queryTitle.isBlank()) {
+                appendLog(SkydiveLogStatus.SKIPPED, "Could not read video title yet — enable AccessibilityService and try again.")
+                speakCallback?.invoke("I couldn't read the video title from the screen yet. Make sure Accessibility is turned on!", AnyaEmotion.WORRIED)
+                return false
+            }
+            val factCheckUrl = SkydiveBrainClient.buildFactCheckUrl(queryTitle)
+            val opened = SkydiveAccessibilityService.openUrlWithContext(appCtx, factCheckUrl, "com.android.chrome")
+            appendLog(
+                if (opened) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
+                "${if (opened) "Fact-checking in Chrome" else "Could not open Chrome"}: \"$queryTitle\"",
+            )
+            val note = brainClient.analyzeVideoCredibility(
+                videoTitle = queryTitle,
+                videoSnippet = video?.snippet.orEmpty(),
+                settings = _uiState.value.settings,
+            )
+            _uiState.update { it.copy(statusBanner = note) }
+            speakCallback?.invoke(note, AnyaEmotion.CURIOUS)
+            return opened
         }
         val service = SkydiveAccessibilityService.instance
         if (service == null) {
             appendLog(SkydiveLogStatus.SKIPPED, "Enable AccessibilityService to run: ${step.description}")
-            return
+            _uiState.update {
+                it.copy(
+                    statusBanner = "Turn on AccessibilityService in ANYADIVE tab so Anya can click videos and read their titles.",
+                )
+            }
+            speakCallback?.invoke("I opened YouTube! Turn on Accessibility service so I can click the video and check it for you.", AnyaEmotion.CURIOUS)
+            return false
+        }
+        if (step.type == SkydiveActionType.CLICK_VIDEO_INDEX) {
+            val idx = step.value.toIntOrNull()?.coerceIn(1, 10) ?: 1
+            var result = service.tapNthVideoResult(idx)
+            // Retry once after scrolling down slightly in case the Nth card sits just below the fold or was still loading
+            if (result == null) {
+                service.scroll(forward = true)
+                delay(900L)
+                result = service.tapNthVideoResult(idx)
+            }
+            if (result != null) {
+                lastCapturedVideo = result
+                appendLog(SkydiveLogStatus.EXECUTED, "Clicked video #$idx: \"${result.title}\"")
+                return true
+            } else {
+                appendLog(SkydiveLogStatus.ERROR, "Could not find video #$idx on screen yet.")
+                speakCallback?.invoke("I couldn't spot video number $idx on YouTube. Scroll once and try again!", AnyaEmotion.CONFUSED)
+                return false
+            }
+        }
+        if (step.type == SkydiveActionType.READ_VIDEO_CONTENT) {
+            val read = service.readCurrentVideoContext()
+            if (read != null && read.title.isNotBlank()) {
+                lastCapturedVideo = read
+                appendLog(SkydiveLogStatus.EXECUTED, "Read video title: \"${read.title}\"")
+            } else if (lastCapturedVideo != null) {
+                appendLog(SkydiveLogStatus.EXECUTED, "Using search card title: \"${lastCapturedVideo!!.title}\"")
+            } else {
+                appendLog(SkydiveLogStatus.ERROR, "Could not read video details from active screen.")
+                return false
+            }
+            return true
+        }
+        if (step.type == SkydiveActionType.TAP_TEXT) {
+            val bounds = service.findTargetBoundsByText(step.target)
+            if (bounds != null && AnyaOverlayStateBus.state.value.isServiceRunning) {
+                AnyaOverlayStateBus.requestTravelAndTap(
+                    targetX = bounds.centerX().toFloat(),
+                    targetY = bounds.centerY().toFloat(),
+                    targetLabel = step.target,
+                    executeRealTapOnArrival = true,
+                )
+                appendLog(
+                    SkydiveLogStatus.EXECUTED,
+                    "Anya is traveling to \"${step.target}\" @(${bounds.centerX()},${bounds.centerY()}) to tap it!",
+                )
+                return true
+            }
         }
         val ok = when (step.type) {
-            SkydiveActionType.OPEN_APP -> service.launchAppByLabelOrPackage(step.target)
             SkydiveActionType.TAP_TEXT -> service.tapNodeByText(step.target)
             SkydiveActionType.INPUT_TEXT -> service.inputTextIntoFocusedOrFirstField(step.value, step.target)
             SkydiveActionType.SCROLL_DOWN -> service.scroll(forward = true)
@@ -265,15 +419,25 @@ class SkydiveAgentViewModel(
             SkydiveActionType.PRESS_HOME -> service.performHome()
             SkydiveActionType.OPEN_RECENTS -> service.performRecents()
             SkydiveActionType.OPEN_NOTIFICATIONS -> service.performNotifications()
-            SkydiveActionType.WAIT_MS -> {
-                Thread.sleep((step.value.toLongOrNull() ?: 500L).coerceIn(100L, 2500L))
-                true
-            }
-            SkydiveActionType.SPEAK_ONLY -> true
+            else -> true
         }
         appendLog(
             if (ok) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
             "${if (ok) "Done" else "Could not run"}: ${step.description}",
+        )
+        return true
+    }
+
+    fun performOverlayArrivedTap(targetX: Float, targetY: Float, label: String) {
+        val service = SkydiveAccessibilityService.instance
+        if (service == null) {
+            appendLog(SkydiveLogStatus.SKIPPED, "Arrived at \"$label\" — enable AccessibilityService to tap.")
+            return
+        }
+        val ok = service.dispatchTapAt(targetX, targetY)
+        appendLog(
+            if (ok) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
+            "${if (ok) "Tapped" else "Could not tap"} \"$label\" after traveling there!",
         )
     }
 

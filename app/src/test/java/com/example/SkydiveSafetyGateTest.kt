@@ -116,4 +116,68 @@ class SkydiveSafetyGateTest {
         assertEquals(SkydiveActionType.TAP_TEXT, plan.steps[1].type)
         assertEquals("Battery", plan.steps[1].target)
     }
+
+    @Test
+    fun fastIntentHandlesChromeYoutubeAndSearchCommands() {
+        val openYt = SkydiveBrainClient.buildLocalFastPlan("open chrome and search youtube")
+        assertTrue(openYt != null)
+        assertEquals(SkydiveActionType.OPEN_URL, openYt!!.steps.first().type)
+        assertEquals("com.android.chrome", openYt.steps.first().target)
+        assertEquals("https://www.youtube.com", openYt.steps.first().value)
+        assertEquals(SkydiveRiskLevel.SAFE, SkydiveSafetyGate.classifyPlan(openYt).steps.first().risk)
+
+        val ytSearch = SkydiveBrainClient.buildLocalFastPlan("open chrome and search lofi music on youtube")
+        assertTrue(ytSearch != null)
+        assertEquals("https://www.youtube.com/results?search_query=lofi+music", ytSearch!!.steps.first().value)
+        assertEquals("com.android.chrome", ytSearch.steps.first().target)
+
+        val webSearch = SkydiveBrainClient.buildLocalFastPlan("open chrome and search weather today")
+        assertTrue(webSearch != null)
+        assertEquals("https://www.google.com/search?q=weather+today", webSearch!!.steps.first().value)
+
+        val openChrome = SkydiveBrainClient.buildLocalFastPlan("open chrome")
+        assertTrue(openChrome != null)
+        assertEquals(SkydiveActionType.OPEN_APP, openChrome!!.steps.first().type)
+        assertEquals("chrome", openChrome.steps.first().target)
+    }
+
+    @Test
+    fun multiStepYoutubeVideoFactCheckPlanAndOrdinalsWork() {
+        assertEquals(1, SkydiveBrainClient.parseOrdinalIndex("click the first video"))
+        assertEquals(2, SkydiveBrainClient.parseOrdinalIndex("click the second video"))
+        assertEquals(3, SkydiveBrainClient.parseOrdinalIndex("open the 3rd video"))
+        assertEquals(4, SkydiveBrainClient.parseOrdinalIndex("play video 4"))
+
+        val fullPlan = SkydiveBrainClient.buildLocalFastPlan(
+            "open youtube and search for alien pyramid discovery and click the second video and check about the content of that video in chrome if it was real or not"
+        )
+        assertTrue(fullPlan != null)
+        val types = fullPlan!!.steps.map { it.type }
+        assertEquals(
+            listOf(
+                SkydiveActionType.OPEN_URL,
+                SkydiveActionType.WAIT_MS,
+                SkydiveActionType.CLICK_VIDEO_INDEX,
+                SkydiveActionType.WAIT_MS,
+                SkydiveActionType.READ_VIDEO_CONTENT,
+                SkydiveActionType.FACT_CHECK_IN_CHROME,
+            ),
+            types,
+        )
+        assertEquals(
+            "https://www.youtube.com/results?search_query=alien+pyramid+discovery",
+            fullPlan.steps[0].value,
+        )
+        assertEquals("2", fullPlan.steps[2].value)
+
+        val checkUrl = SkydiveBrainClient.buildFactCheckUrl("Alien Pyramid Discovery")
+        assertEquals(
+            "https://www.google.com/search?q=Alien+Pyramid+Discovery+fact+check+real+or+fake",
+            checkUrl,
+        )
+        val cleaned = com.example.accessibility_engine.SkydiveAccessibilityService.cleanVideoTitle(
+            "Play video Alien Pyramid Discovery - 12K views - 2 days ago"
+        )
+        assertEquals("Alien Pyramid Discovery", cleaned)
+    }
 }

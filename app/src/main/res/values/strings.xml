@@ -1,10 +1,14 @@
 <resources>
-    <string name="app_name">SKYDIVE X ANYA</string>
-    <string name="phase_badge">PHASE 5 · SKYDIVE + ANYA</string>
-    <string name="studio_title">SKYDIVE X ANYA</string>
-    <string name="studio_subtitle">Voice-first companion paired with user-approved phone automation.</string>
+    <string name="app_name">ANYADIVE</string>
+    <string name="phase_badge">PHASE 7 · COMPLETE</string>
+    <string name="studio_title">ANYADIVE</string>
+    <string name="studio_subtitle">Voice-first companion paired with floating Peek Mode &amp; user-approved automation.</string>
     <string name="local_first_badge">No Sign-In Required</string>
-    <string name="skydive_accessibility_description">Allows SKYDIVE to read on-screen controls and execute user-approved taps, scrolls, navigation, and text input when you issue a command. Sensitive actions always require confirmation and can be halted anytime with Emergency STOP.</string>
+    <string name="skydive_accessibility_description">Allows ANYADIVE to read on-screen controls and execute user-approved taps, scrolls, navigation, and text input when you issue a command. Sensitive actions always require confirmation and can be halted anytime with Emergency STOP.</string>
+    <string name="overlay_channel_name">Anya Floating Companion</string>
+    <string name="overlay_channel_description">Keeps the draggable Anya floating bubble and Edge Peek Mode active while you use other apps.</string>
+    <string name="overlay_notification_title">Anya Overlay Active</string>
+    <string name="overlay_notification_text">Tap actions below to switch Float, Peek Edge, or Stop immediately.</string>
     <string name="preview_primary_sentence">Hi there! What are we doing today?</string>
     <string name="preview_warmth_sentence">Oh, I\'m so happy to see you! Let\'s do something fun together.</string>
     <string name="preview_playful_sentence">Wait a second! Did you see that? Okay, I just had a really fun idea!</string>

@@ -77,7 +77,7 @@ fun SkydiveAgentTab(
             title = { Text("Enable Accessibility Control") },
             text = {
                 Text(
-                    "SKYDIVE uses Android AccessibilityService strictly to read visible labels and execute taps, scrolls, or text entry when you issue a command. Financial, destructive, and messaging actions always pause for your approval, and Emergency STOP halts everything immediately."
+                    "ANYADIVE uses Android AccessibilityService strictly to read visible labels and execute taps, scrolls, or text entry when you issue a command. Financial, destructive, and messaging actions always pause for your approval, and Emergency STOP halts everything immediately."
                 )
             },
             confirmButton = {
@@ -239,7 +239,7 @@ fun SkydiveAgentTab(
                         text = if (isConnected) {
                             "Active foreground app: ${activePackage.ifBlank { "Ready" }}"
                         } else {
-                            "Not enabled yet. SKYDIVE can still plan safely, and enabling Accessibility lets it tap/scroll on your behalf."
+                            "Not enabled yet. ANYADIVE can still plan safely, and enabling Accessibility lets it tap/scroll on your behalf."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -275,7 +275,7 @@ fun SkydiveAgentTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(Icons.Outlined.Lan, contentDescription = null, tint = AnyaRose, modifier = Modifier.size(18.dp))
-                        Text("SKYDIVE Brain Backend", style = MaterialTheme.typography.titleMedium)
+                        Text("ANYADIVE Brain Backend", style = MaterialTheme.typography.titleMedium)
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(
@@ -407,7 +407,7 @@ fun SkydiveAgentTab(
                     OutlinedTextField(
                         value = uiState.commandInput,
                         onValueChange = viewModel::updateCommandInput,
-                        label = { Text("Ask SKYDIVE X ANYA") },
+                        label = { Text("Ask ANYADIVE") },
                         placeholder = { Text("e.g. Open notifications or Delete my account") },
                         maxLines = 3,
                         shape = RoundedCornerShape(14.dp),

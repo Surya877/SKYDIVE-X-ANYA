@@ -125,6 +125,7 @@ dependencies {
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
   implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+  implementation(libs.androidx.biometric)
   implementation(libs.commons.compress)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)

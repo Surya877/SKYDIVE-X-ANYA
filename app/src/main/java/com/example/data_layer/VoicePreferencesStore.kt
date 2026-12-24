@@ -41,6 +41,11 @@ class VoicePreferencesStore(private val context: Context) {
         val SHERPA_SPEAKER_ID = androidx.datastore.preferences.core.intPreferencesKey("sherpa_speaker_id")
         val ACTIVE_LANGUAGE = stringPreferencesKey("active_language")
         val SAVED_AT_MILLIS = longPreferencesKey("saved_at_millis")
+        val OWNER_NAME = stringPreferencesKey("owner_name")
+    }
+
+    val ownerNameFlow: Flow<String> = context.voiceDataStore.data.map { prefs ->
+        prefs[Keys.OWNER_NAME].orEmpty().trim()
     }
 
     val voiceProfileFlow: Flow<VoiceProfile> = context.voiceDataStore.data.map { prefs ->
@@ -91,6 +96,13 @@ class VoicePreferencesStore(private val context: Context) {
             prefs[Keys.SHERPA_SPEAKER_ID] = profile.sherpaSpeakerId
             prefs[Keys.ACTIVE_LANGUAGE] = profile.activeLanguage.bcp47Tag
             prefs[Keys.SAVED_AT_MILLIS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun saveOwnerName(name: String) {
+        val cleaned = name.trim().take(32)
+        context.voiceDataStore.edit { prefs ->
+            prefs[Keys.OWNER_NAME] = cleaned
         }
     }
 }

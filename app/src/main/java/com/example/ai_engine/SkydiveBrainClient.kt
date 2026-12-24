@@ -24,6 +24,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -122,6 +123,14 @@ class SkydiveBrainClient {
         screenSummary: String,
     ): Result<SkydivePlan> = withContext(Dispatchers.IO) {
         val start = SystemClock.elapsedRealtime()
+        // Fast deterministic path for direct app launches, Chrome/YouTube searches & simple navigation
+        buildLocalFastPlan(goal)?.let { fast ->
+            return@withContext Result.success(
+                SkydiveSafetyGate.classifyPlan(
+                    fast.copy(latencyMs = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L))
+                )
+            )
+        }
         val prompt = buildPlannerPrompt(goal, activePackage, screenSummary)
         try {
             val rawOutput = when (settings.backend) {
@@ -152,6 +161,40 @@ class SkydiveBrainClient {
         }
     }
 
+    /**
+     * Generates a brief, honest verification note about a captured YouTube video title/snippet
+     * to speak aloud while opening Chrome fact-check results. Never claims certainty without sources.
+     */
+    suspend fun analyzeVideoCredibility(
+        videoTitle: String,
+        videoSnippet: String,
+        settings: AiProviderSettings,
+    ): String = withContext(Dispatchers.IO) {
+        val fallback = "I opened Chrome to fact-check \"$videoTitle\" so you can verify trusted sources directly."
+        val prompt = """
+            You are Anya helping verify whether a YouTube video claim looks credible or needs checking.
+            Video title: "$videoTitle"
+            Visible snippet: "${videoSnippet.take(280)}"
+            Reply in 1 short honest sentence (max 28 words). Note clearly that you don't have live web access and point the user to the Chrome search results we just opened to verify if it's real or clickbait.
+            Do NOT claim certainty about recent events or fake news.
+        """.trimIndent()
+        return@withContext runCatching {
+            when (settings.backend) {
+                AiBackendMode.FIREBASE_GEMINI -> {
+                    val model = Firebase.ai.generativeModel(modelName = "gemini-2.5-flash")
+                    model.generateContent(prompt).text?.trim()?.takeIf { it.isNotBlank() } ?: fallback
+                }
+                AiBackendMode.OLLAMA_LAN -> {
+                    val validUrl = SkydiveSafetyGate.validateEndpointUrl(settings.ollamaBaseUrl).getOrThrow()
+                    callOllamaChat(validUrl, settings.ollamaModelName, prompt)
+                        .trim()
+                        .takeIf { it.isNotBlank() }
+                        ?: fallback
+                }
+            }
+        }.getOrDefault(fallback)
+    }
+
     private fun callOllamaChat(baseUrl: String, model: String, prompt: String): String {
         val payload = JSONObject().apply {
             put("model", model.ifBlank { "qwen3:8b" })
@@ -180,21 +223,23 @@ class SkydiveBrainClient {
     }
 
     private fun buildPlannerPrompt(goal: String, activePackage: String, screenSummary: String): String = """
-        You are SKYDIVE X ANYA, a cheerful, helpful Android automation planner.
+        You are ANYADIVE, a cheerful, helpful Android automation planner.
         Return ONLY valid JSON (no markdown fences) with this exact schema:
         {
           "reply": "Short warm 1-sentence reply Anya will speak aloud.",
           "emotion": "HAPPY|EXCITED|CURIOUS|PLAYFUL|PROUD|WORRIED|CONFUSED|NEUTRAL",
           "steps": [
             {
-              "type": "SPEAK_ONLY|OPEN_APP|TAP_TEXT|INPUT_TEXT|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|PRESS_HOME|OPEN_RECENTS|OPEN_NOTIFICATIONS|WAIT_MS",
-              "target": "app name, button text, or field hint (empty if N/A)",
-              "value": "text to type or milliseconds (empty if N/A)",
+              "type": "SPEAK_ONLY|OPEN_APP|OPEN_URL|TAP_TEXT|INPUT_TEXT|CLICK_VIDEO_INDEX|READ_VIDEO_CONTENT|FACT_CHECK_IN_CHROME|SCROLL_DOWN|SCROLL_UP|PRESS_BACK|PRESS_HOME|OPEN_RECENTS|OPEN_NOTIFICATIONS|WAIT_MS",
+              "target": "app name/package (e.g. com.android.chrome or com.google.android.youtube), button text, or field hint (empty if N/A)",
+              "value": "https:// URL (for OPEN_URL), 1-based video index (for CLICK_VIDEO_INDEX), text to type, or milliseconds (empty if N/A)",
               "description": "Clear human-readable description of this single action"
             }
           ]
         }
-        Keep plans concise (1-4 steps). If the user is just chatting, return a single SPEAK_ONLY step.
+        Prefer OPEN_URL with target="com.android.chrome" and a full https:// URL for any browser/Chrome/Google/YouTube search request.
+        For "open YouTube, search X, click Nth video, check in Chrome if real", emit: OPEN_URL(YouTube search) -> WAIT_MS(2600) -> CLICK_VIDEO_INDEX(N) -> WAIT_MS(2400) -> READ_VIDEO_CONTENT -> FACT_CHECK_IN_CHROME.
+        Keep plans concise (1-6 steps). If the user is just chatting, return a single SPEAK_ONLY step.
         Current foreground app: ${activePackage.ifBlank { "unknown" }}
         Visible screen elements:
         ${screenSummary.take(1600)}
@@ -202,6 +247,314 @@ class SkydiveBrainClient {
     """.trimIndent()
 
     companion object {
+        private const val CHROME_PKG = "com.android.chrome"
+        private const val YOUTUBE_PKG = "com.google.android.youtube"
+
+        fun parseOrdinalIndex(rawText: String): Int? {
+            val q = rawText.lowercase(Locale.US)
+            val map = listOf(
+                Regex("\\b(?:1st|first)\\s+video\\b") to 1,
+                Regex("\\b(?:2nd|second)\\s+video\\b") to 2,
+                Regex("\\b(?:3rd|third)\\s+video\\b") to 3,
+                Regex("\\b(?:4th|fourth)\\s+video\\b") to 4,
+                Regex("\\b(?:5th|fifth)\\s+video\\b") to 5,
+                Regex("\\b(?:6th|sixth)\\s+video\\b") to 6,
+                Regex("\\bvideo\\s*(?:#|number\\s*)?(\\d{1,2})\\b") to -1,
+            )
+            for ((regex, idx) in map) {
+                val match = regex.find(q) ?: continue
+                return if (idx > 0) idx else match.groupValues.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 10)
+            }
+            return null
+        }
+
+        fun buildFactCheckUrl(videoTitle: String): String {
+            val cleaned = videoTitle.trim().take(120).ifBlank { "youtube video fact check" }
+            val encoded = URLEncoder.encode("$cleaned fact check real or fake", "UTF-8")
+            return "https://www.google.com/search?q=$encoded"
+        }
+
+        /**
+         * Pure-Kotlin instant planner for reliable direct app launches, Chrome/YouTube web searches,
+         * multi-step YouTube -> click Nth video -> fact-check in Chrome workflows, and basic navigation.
+         */
+        fun buildLocalFastPlan(rawGoal: String): SkydivePlan? {
+            val goal = rawGoal.trim()
+            if (goal.isEmpty()) return null
+            val q = goal.lowercase(Locale.US).replace(Regex("\\s+"), " ")
+            // Never intercept destructive / risky keywords — let safety-gated flow handle them explicitly
+            val riskyTerms = listOf("factory reset", "wipe", "uninstall", "delete", "pay ", "payment", "upi", "transfer", "send message")
+            if (riskyTerms.any { it in q }) return null
+
+            val wantsChrome = q.contains("chrome") || q.contains("browser")
+            val wantsFactCheck = listOf(
+                "real or not", "real or fake", "fake or real", "true or false",
+                "fact check", "fact-check", "verify", "check about", "check if", "is it real",
+            ).any { it in q }
+            val videoIdx = parseOrdinalIndex(q)
+            val preferredBrowser = if (wantsChrome) CHROME_PKG else ""
+
+            // 0A) Fact-check the currently open video directly ("check this video in chrome if real or not")
+            if (wantsFactCheck && videoIdx == null && !q.contains("search")) {
+                return SkydivePlan(
+                    goal = goal,
+                    providerLabel = "ANYADIVE Fact-Check",
+                    spokenReply = "Reading the video title and checking it in Chrome for you!",
+                    emotion = AnyaEmotion.CURIOUS,
+                    steps = listOf(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.READ_VIDEO_CONTENT,
+                            target = YOUTUBE_PKG,
+                            description = "Read current video title and details from screen",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.FACT_CHECK_IN_CHROME,
+                            target = CHROME_PKG,
+                            description = "Fact-check video content in Chrome",
+                        ),
+                    ),
+                )
+            }
+
+            // 0B) Multi-step: "open youtube and search (for) <query> and click the <2nd/3rd> video (and check ... in chrome if real or not)"
+            if (q.contains("youtube") && videoIdx != null) {
+                val ytSearchTermRegex = Regex(
+                    "(?:search(?:\\s+for)?|find|look\\s+up)\\s+(.+?)(?:\\s+(?:and|then|on\\s+youtube)\\s+(?:click|open|tap|play|select|watch|pick)|\\s+(?:click|open|tap|play|select|watch|pick)\\s+(?:the\\s+)?(?:1st|first|2nd|second|3rd|third|4th|fourth|5th|fifth|6th|sixth|video)|$)"
+                )
+                val extractedQuery = ytSearchTermRegex.find(q)
+                    ?.groupValues?.getOrNull(1)
+                    ?.replace(Regex("\\s+(?:on|in)\\s+youtube$"), "")
+                    ?.replace(Regex("\\s+and$"), "")
+                    ?.trim()
+                    .orEmpty()
+                    .takeIf { it.isNotBlank() && it != "youtube" }
+
+                val steps = mutableListOf<SkydiveActionStep>()
+                if (extractedQuery != null) {
+                    val encoded = URLEncoder.encode(extractedQuery, "UTF-8")
+                    steps.add(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.OPEN_URL,
+                            target = YOUTUBE_PKG,
+                            value = "https://www.youtube.com/results?search_query=$encoded",
+                            description = "Search YouTube for \"$extractedQuery\"",
+                        )
+                    )
+                    steps.add(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.WAIT_MS,
+                            value = "2800",
+                            description = "Wait for YouTube search results to load",
+                        )
+                    )
+                }
+                val ordinalLabel = when (videoIdx) {
+                    1 -> "1st"
+                    2 -> "2nd"
+                    3 -> "3rd"
+                    else -> "${videoIdx}th"
+                }
+                steps.add(
+                    SkydiveActionStep(
+                        id = UUID.randomUUID().toString().take(8),
+                        type = SkydiveActionType.CLICK_VIDEO_INDEX,
+                        target = YOUTUBE_PKG,
+                        value = videoIdx.toString(),
+                        description = "Click the $ordinalLabel YouTube video result",
+                    )
+                )
+                if (wantsFactCheck) {
+                    steps.add(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.WAIT_MS,
+                            value = "2400",
+                            description = "Wait for video details to load",
+                        )
+                    )
+                    steps.add(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.READ_VIDEO_CONTENT,
+                            target = YOUTUBE_PKG,
+                            description = "Read video title and description",
+                        )
+                    )
+                    steps.add(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.FACT_CHECK_IN_CHROME,
+                            target = CHROME_PKG,
+                            description = "Fact-check video content in Chrome",
+                        )
+                    )
+                }
+                val reply = when {
+                    extractedQuery != null && wantsFactCheck ->
+                        "Searching YouTube for $extractedQuery, opening the $ordinalLabel video, and checking it in Chrome!"
+                    extractedQuery != null ->
+                        "Searching YouTube for $extractedQuery and opening the $ordinalLabel video!"
+                    wantsFactCheck ->
+                        "Opening the $ordinalLabel video and checking it in Chrome!"
+                    else ->
+                        "Opening the $ordinalLabel video on YouTube!"
+                }
+                return SkydivePlan(
+                    goal = goal,
+                    providerLabel = "ANYADIVE Multi-Step",
+                    spokenReply = reply,
+                    emotion = if (wantsFactCheck) AnyaEmotion.CURIOUS else AnyaEmotion.EXCITED,
+                    steps = steps,
+                )
+            }
+
+            // 1) "open chrome and search <something> on youtube" or "search <something> on youtube"
+            val ytQueryRegex = Regex("(?:search(?: for)?|find|look up|play)\\s+(.+?)\\s+(?:on|in)\\s+youtube\\b")
+            ytQueryRegex.find(q)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { term ->
+                val encoded = URLEncoder.encode(term, "UTF-8")
+                return SkydivePlan(
+                    goal = goal,
+                    providerLabel = "ANYADIVE Fast Intent",
+                    spokenReply = "Searching YouTube for $term!",
+                    emotion = AnyaEmotion.EXCITED,
+                    steps = listOf(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.OPEN_URL,
+                            target = preferredBrowser,
+                            value = "https://www.youtube.com/results?search_query=$encoded",
+                            description = "Search \"$term\" on YouTube${if (wantsChrome) " in Chrome" else ""}",
+                        )
+                    ),
+                )
+            }
+
+            // 2) "open chrome and search youtube" / "open chrome and go to youtube" / "open youtube in chrome"
+            if (q.contains("youtube") && (wantsChrome || q.contains("search youtube") || q.contains("open youtube in") || q.contains("go to youtube"))) {
+                val afterYoutube = Regex("(?:youtube\\s+(?:for|and search|search)\\s+)(.+)").find(q)?.groupValues?.getOrNull(1)?.trim()
+                val url = if (!afterYoutube.isNullOrBlank()) {
+                    "https://www.youtube.com/results?search_query=${URLEncoder.encode(afterYoutube, "UTF-8")}"
+                } else {
+                    "https://www.youtube.com"
+                }
+                return SkydivePlan(
+                    goal = goal,
+                    providerLabel = "ANYADIVE Fast Intent",
+                    spokenReply = if (!afterYoutube.isNullOrBlank()) "Opening YouTube and searching for $afterYoutube!" else "Opening YouTube in Chrome for you!",
+                    emotion = AnyaEmotion.EXCITED,
+                    steps = listOf(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.OPEN_URL,
+                            target = CHROME_PKG,
+                            value = url,
+                            description = if (!afterYoutube.isNullOrBlank()) "Open Chrome and search YouTube for \"$afterYoutube\"" else "Open YouTube in Chrome",
+                        )
+                    ),
+                )
+            }
+
+            // 3) "open chrome and search <query>" / "search <query> on chrome" / "google <query>"
+            val webSearchRegex = Regex("(?:open\\s+(?:chrome|browser)\\s+(?:and|then|to)\\s+(?:search(?: for)?|google|look up|find)\\s+|search(?: for)?\\s+|google\\s+)(.+)")
+            webSearchRegex.find(q)?.groupValues?.getOrNull(1)?.trim()?.let { rawTerm ->
+                val cleanedTerm = rawTerm
+                    .replace(Regex("\\s+(?:in|on|using)\\s+(?:chrome|google|browser)$"), "")
+                    .trim()
+                if (cleanedTerm.isNotEmpty() && cleanedTerm != "for" && !cleanedTerm.startsWith("in ")) {
+                    val url = when {
+                        cleanedTerm == "youtube" -> "https://www.youtube.com"
+                        cleanedTerm.startsWith("http://") || cleanedTerm.startsWith("https://") -> cleanedTerm
+                        Regex("^[a-z0-9-]+\\.(com|org|net|in|io|dev|co)$").matches(cleanedTerm) -> "https://$cleanedTerm"
+                        else -> "https://www.google.com/search?q=${URLEncoder.encode(cleanedTerm, "UTF-8")}"
+                    }
+                    return SkydivePlan(
+                        goal = goal,
+                        providerLabel = "ANYADIVE Fast Intent",
+                        spokenReply = if (url == "https://www.youtube.com") "Opening YouTube in Chrome!" else "Searching for $cleanedTerm in Chrome!",
+                        emotion = AnyaEmotion.EXCITED,
+                        steps = listOf(
+                            SkydiveActionStep(
+                                id = UUID.randomUUID().toString().take(8),
+                                type = SkydiveActionType.OPEN_URL,
+                                target = CHROME_PKG,
+                                value = url,
+                                description = if (url == "https://www.youtube.com") "Open YouTube in Chrome" else "Search \"$cleanedTerm\" in Chrome",
+                            )
+                        ),
+                    )
+                }
+            }
+
+            // 4) Direct "open <app>" (single command without complex follow-up)
+            val openAppMatch = Regex("^(?:please\\s+)?(?:open|launch|start)\\s+([a-z0-9 ._-]{2,28})$").find(q)
+            if (openAppMatch != null) {
+                val appName = openAppMatch.groupValues[1].trim()
+                if (!appName.contains(" and ") && !appName.contains("notification")) {
+                    return SkydivePlan(
+                        goal = goal,
+                        providerLabel = "ANYADIVE Fast Intent",
+                        spokenReply = "Opening ${appName.replaceFirstChar { it.uppercaseChar() }}!",
+                        emotion = AnyaEmotion.HAPPY,
+                        steps = listOf(
+                            SkydiveActionStep(
+                                id = UUID.randomUUID().toString().take(8),
+                                type = SkydiveActionType.OPEN_APP,
+                                target = appName,
+                                description = "Open $appName",
+                            )
+                        ),
+                    )
+                }
+            }
+
+            // 4B) Direct "tap <target>" / "walk to <target> and tap" / "click <target>"
+            com.example.anya_companion.AnyaTravelPlanner.parseTapCommand(goal)?.let { targetLabel ->
+                return SkydivePlan(
+                    goal = goal,
+                    providerLabel = "ANYADIVE Walk & Tap",
+                    spokenReply = "On my way to tap $targetLabel!",
+                    emotion = AnyaEmotion.HAPPY,
+                    steps = listOf(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.TAP_TEXT,
+                            target = targetLabel,
+                            description = "Walk/travel to \"$targetLabel\" and tap it",
+                        )
+                    ),
+                )
+            }
+
+            // 5) Simple system navigation
+            return when {
+                q == "go back" || q == "press back" || q == "back" -> SkydivePlan(
+                    goal, "ANYADIVE Fast Intent", "Going back!", AnyaEmotion.NEUTRAL,
+                    listOf(SkydiveActionStep(UUID.randomUUID().toString().take(8), SkydiveActionType.PRESS_BACK, description = "Press Back")),
+                )
+                q == "go home" || q == "home screen" -> SkydivePlan(
+                    goal, "ANYADIVE Fast Intent", "Going home!", AnyaEmotion.HAPPY,
+                    listOf(SkydiveActionStep(UUID.randomUUID().toString().take(8), SkydiveActionType.PRESS_HOME, description = "Go to Home screen")),
+                )
+                q == "scroll down" -> SkydivePlan(
+                    goal, "ANYADIVE Fast Intent", "Scrolling down!", AnyaEmotion.NEUTRAL,
+                    listOf(SkydiveActionStep(UUID.randomUUID().toString().take(8), SkydiveActionType.SCROLL_DOWN, description = "Scroll down")),
+                )
+                q == "scroll up" -> SkydivePlan(
+                    goal, "ANYADIVE Fast Intent", "Scrolling up!", AnyaEmotion.NEUTRAL,
+                    listOf(SkydiveActionStep(UUID.randomUUID().toString().take(8), SkydiveActionType.SCROLL_UP, description = "Scroll up")),
+                )
+                q == "open notifications" || q == "show notifications" -> SkydivePlan(
+                    goal, "ANYADIVE Fast Intent", "Opening notifications!", AnyaEmotion.NEUTRAL,
+                    listOf(SkydiveActionStep(UUID.randomUUID().toString().take(8), SkydiveActionType.OPEN_NOTIFICATIONS, description = "Open notification shade")),
+                )
+                else -> null
+            }
+        }
+
         /**
          * Pure-Kotlin forgiving JSON extractor so both JVM unit tests and smaller local Ollama models
          * parse cleanly even if the model wraps JSON in markdown code fences.

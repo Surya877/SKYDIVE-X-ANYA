@@ -8,9 +8,21 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.animation_engine.LipSyncFrame
 import com.example.animation_engine.RealTimeLipSyncBus
+import com.example.anya_companion.AnyaBuddyBrain
+import com.example.anya_companion.AnyaBuddyReaction
+import com.example.anya_companion.AnyaDragBehavior
+import com.example.anya_companion.AnyaFlightCommand
+import com.example.anya_companion.AnyaHitZone
 import com.example.anya_companion.AnyaPoseKey
 import com.example.anya_companion.AnyaSpritePackManager
+import com.example.anya_companion.AnyaTravelPlanner
+import com.example.anya_companion.AnyaVisibilityCommand
 import com.example.anya_companion.CompanionPreviewMode
+import com.example.overlay_engine.AnyaOverlayStateBus
+import com.example.overlay_engine.OverlayDisplayMode
+import java.util.Calendar
+import com.example.core.OwnerFingerprintGuard
+import com.example.core.OwnerGuardStatus
 import com.example.data_layer.SkydiveLocalDatabase
 import com.example.data_layer.VoiceEvaluationEntity
 import com.example.data_layer.VoiceEvaluationRepository
@@ -43,6 +55,7 @@ import com.example.voice_engine.VoicePlaybackState
 import com.example.voice_engine.VoiceProfile
 import com.example.voice_engine.VoiceProvider
 import com.example.voice_engine.VoiceStylePreset
+import com.example.voice_engine.VoiceWakeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,6 +118,23 @@ data class EnglishVoiceUiState(
     val companionPreviewMode: CompanionPreviewMode = CompanionPreviewMode.LIVE,
     val specialPoseOverride: AnyaPoseKey? = null,
     val customSpritePaths: Map<AnyaPoseKey, String> = emptyMap(),
+    val autoLiveMoodEnabled: Boolean = true,
+    val timePeriodLabel: String = AnyaBuddyBrain.timePeriodLabel(Calendar.getInstance().get(Calendar.HOUR_OF_DAY)),
+    val buddySpeechBubble: String? = null,
+    val isCrying: Boolean = false,
+    val isFainted: Boolean = false,
+    val isFlightReady: Boolean = false,
+    val isLaunchingRocket: Boolean = false,
+    val isParachuteDropping: Boolean = false,
+    val wakeWordState: VoiceWakeState = VoiceWakeState.OFF,
+    val lastHeardTranscript: String = "",
+    val ownerGuardStatus: OwnerGuardStatus = OwnerGuardStatus.IDLE,
+    val ownerGuardNote: String = "",
+    val savedOwnerName: String = "",
+    val ownerNameInput: String = "",
+    val dragBehavior: AnyaDragBehavior = AnyaDragBehavior.IDLE,
+    val lastHitZoneLabel: String? = null,
+    val askAnyaInput: String = "",
     val statusBanner: String? = null,
     val errorMessage: String? = null,
     val showOfflineFallbackAction: Boolean = false,
@@ -159,8 +189,17 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
 
     @Volatile private var playingSavedNeuralInOffline = false
     @Volatile private var patCycleIndex = 0
+    @Volatile private var autoMoodTick = 0
+    @Volatile private var lastBuddyHitZone: AnyaHitZone? = null
+    @Volatile private var lastBuddyHitMs = 0L
+    @Volatile private var recentBuddyHitCount = 0
     private var corePackJob: Job? = null
     private var sherpaInstallJob: Job? = null
+    private var buddyRecoveryJob: Job? = null
+    private var autoMoodJob: Job? = null
+
+    /** Optional hook wired by MainActivity to send "Ask Anya" prompts through SKYDIVE/Gemini/Ollama. */
+    var onAskAnyaPrompt: ((String) -> Unit)? = null
 
     val evaluations: StateFlow<List<VoiceEvaluationEntity>> = evaluationRepo.evaluations
         .stateIn(
@@ -198,6 +237,7 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             bootstrapVoiceEngines()
         }
+        startAutonomousMoodLoop()
     }
 
     private suspend fun observeProviderState(provider: VoiceProvider, mode: VoiceEngineMode) {
@@ -254,6 +294,7 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
 
     private suspend fun bootstrapVoiceEngines() {
         val persisted = prefsStore.voiceProfileFlow.first()
+        val persistedOwnerName = prefsStore.ownerNameFlow.first()
         geminiProvider.initialize()
         sherpaProvider.initialize()
         val localInit = localProvider.initialize()
@@ -320,6 +361,8 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
                 customSpritePaths = spritePackManager.scanCustomOverrides(),
                 savedProfile = persisted,
                 draftProfile = resolvedProfile,
+                savedOwnerName = persistedOwnerName,
+                ownerNameInput = persistedOwnerName,
                 compareVoiceA = localVoices.firstOrNull(),
                 compareVoiceB = localVoices.getOrNull(1) ?: localVoices.firstOrNull(),
                 errorMessage = if (resolvedProfile.engineMode == VoiceEngineMode.OFFLINE_ANDROID) {
@@ -1285,7 +1328,7 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
                 statusBanner = when (mode) {
                     CompanionPreviewMode.LIVE -> "Live companion mode: synced to Anya's active emotion & voice."
                     CompanionPreviewMode.WALK -> "Walk animation preview using transparent Anya walk sprite."
-                    CompanionPreviewMode.PEEK -> "Peek Mode preview — shows how Anya will peek from the screen edge in Phase 6."
+                    CompanionPreviewMode.PEEK -> "Peek Mode preview — matches Anya's real front-camera blanket overlay."
                 },
             )
         }
@@ -1306,6 +1349,646 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun startAutonomousMoodLoop() {
+        autoMoodJob?.cancel()
+        autoMoodJob = viewModelScope.launch {
+            while (true) {
+                val state = _uiState.value
+                val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                val period = AnyaBuddyBrain.timePeriodLabel(hour)
+                val speaking = _playbackState.value is VoicePlaybackState.Speaking
+                // Only update mood/sprite when the real time-of-day period actually changes (never randomly!)
+                if (state.timePeriodLabel != period) {
+                    val (mood, pose) = AnyaBuddyBrain.timeBasedMood(hour)
+                    _uiState.update {
+                        if (it.autoLiveMoodEnabled &&
+                            !speaking &&
+                            !it.isCrying &&
+                            !it.isFainted &&
+                            it.dragBehavior == AnyaDragBehavior.IDLE &&
+                            it.companionPreviewMode == CompanionPreviewMode.LIVE
+                        ) {
+                            it.copy(
+                                timePeriodLabel = period,
+                                specialPoseOverride = pose,
+                                emotionSnapshot = EmotionSnapshot(
+                                    currentEmotion = mood,
+                                    previousEmotion = it.emotionSnapshot.currentEmotion,
+                                    intensity = mood.defaultIntensity,
+                                    transitionProgress = 1f,
+                                    reason = "Time of day: $period",
+                                ),
+                            )
+                        } else {
+                            it.copy(timePeriodLabel = period)
+                        }
+                    }
+                }
+                kotlinx.coroutines.delay(60_000L)
+            }
+        }
+    }
+
+    fun toggleAutoLiveMood(enabled: Boolean) {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val period = AnyaBuddyBrain.timePeriodLabel(hour)
+        val (mood, pose) = AnyaBuddyBrain.timeBasedMood(hour)
+        _uiState.update {
+            it.copy(
+                autoLiveMoodEnabled = enabled,
+                timePeriodLabel = period,
+                specialPoseOverride = if (enabled) pose else it.specialPoseOverride,
+                emotionSnapshot = if (enabled) {
+                    it.emotionSnapshot.copy(currentEmotion = mood, reason = "Time-synced: $period")
+                } else {
+                    it.emotionSnapshot
+                },
+                statusBanner = if (enabled) {
+                    "Time-Sync Mood ON: steady expression matched to $period (no random swaps)."
+                } else {
+                    "Manual mode: Anya stays on your chosen expression."
+                },
+            )
+        }
+    }
+
+    fun updateAskAnyaInput(text: String) {
+        _uiState.update { it.copy(askAnyaInput = text.take(240)) }
+    }
+
+    fun handleVisibilityCommand(command: AnyaVisibilityCommand): Boolean {
+        when (command) {
+            AnyaVisibilityCommand.NONE -> return false
+            AnyaVisibilityCommand.HIDE_CAMERA_PEEK -> {
+                val reaction = AnyaBuddyBrain.reactToHideUnderBlanket()
+                buddyRecoveryJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        quietModeSuppressAmbient = true,
+                        companionPreviewMode = CompanionPreviewMode.PEEK,
+                        specialPoseOverride = AnyaPoseKey.PEEK_EDGE,
+                        isCrying = false,
+                        isFainted = false,
+                        isFlightReady = false,
+                        isLaunchingRocket = false,
+                        buddySpeechBubble = reaction.bubbleText,
+                        statusBanner = "Do Not Disturb active — Anya is peeking under her blanket near your camera.",
+                        emotionSnapshot = EmotionSnapshot(
+                            currentEmotion = reaction.emotion,
+                            previousEmotion = it.emotionSnapshot.currentEmotion,
+                            intensity = 0.72f,
+                            transitionProgress = 1f,
+                            reason = "Command: Hide / Do Not Disturb",
+                        ),
+                    )
+                }
+                if (AnyaOverlayStateBus.state.value.isServiceRunning) {
+                    AnyaOverlayStateBus.updateCompanion(
+                        emotion = reaction.emotion,
+                        pose = AnyaPoseKey.PEEK_EDGE,
+                        speechBubbleText = reaction.bubbleText,
+                        isCrying = false,
+                        isFainted = false,
+                    )
+                    AnyaOverlayStateBus.setMode(OverlayDisplayMode.PEEK_CAMERA)
+                }
+                speakWithSmartOfflineRouting(
+                    SpeechRequest(
+                        text = reaction.spokenLine,
+                        sampleId = "buddy_hide_blanket",
+                        profile = _uiState.value.draftProfile,
+                        emotion = reaction.emotion,
+                        previousEmotion = AnyaEmotion.NEUTRAL,
+                        emotionIntensity = 0.7f,
+                        priority = SpeechPriorityTier.USER_DIRECT,
+                    )
+                )
+                return true
+            }
+            AnyaVisibilityCommand.COME_OUT -> {
+                val reaction = AnyaBuddyBrain.reactToComeOut()
+                val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                val (mood, pose) = AnyaBuddyBrain.timeBasedMood(hour)
+                buddyRecoveryJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        quietModeSuppressAmbient = false,
+                        companionPreviewMode = CompanionPreviewMode.LIVE,
+                        specialPoseOverride = if (it.autoLiveMoodEnabled) pose else AnyaPoseKey.HAPPY,
+                        isCrying = false,
+                        isFainted = false,
+                        buddySpeechBubble = reaction.bubbleText,
+                        statusBanner = "Anya came out from her blanket!",
+                        emotionSnapshot = EmotionSnapshot(
+                            currentEmotion = if (it.autoLiveMoodEnabled) mood else reaction.emotion,
+                            previousEmotion = it.emotionSnapshot.currentEmotion,
+                            intensity = 0.85f,
+                            transitionProgress = 1f,
+                            reason = "Command: Come Out",
+                        ),
+                    )
+                }
+                if (AnyaOverlayStateBus.state.value.isServiceRunning) {
+                    AnyaOverlayStateBus.setMode(OverlayDisplayMode.FLOATING)
+                }
+                speakWithSmartOfflineRouting(
+                    SpeechRequest(
+                        text = reaction.spokenLine,
+                        sampleId = "buddy_come_out",
+                        profile = _uiState.value.draftProfile,
+                        emotion = reaction.emotion,
+                        previousEmotion = AnyaEmotion.SHY,
+                        emotionIntensity = 0.8f,
+                        priority = SpeechPriorityTier.USER_DIRECT,
+                    )
+                )
+                buddyRecoveryJob = viewModelScope.launch {
+                    kotlinx.coroutines.delay(reaction.durationMs)
+                    _uiState.update { it.copy(buddySpeechBubble = null) }
+                }
+                return true
+            }
+        }
+    }
+
+    fun syncExitCameraPeek() {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val (mood, pose) = AnyaBuddyBrain.timeBasedMood(hour)
+        _uiState.update {
+            if (it.companionPreviewMode != CompanionPreviewMode.PEEK && !it.quietModeSuppressAmbient) {
+                it
+            } else {
+                it.copy(
+                    quietModeSuppressAmbient = false,
+                    companionPreviewMode = CompanionPreviewMode.LIVE,
+                    specialPoseOverride = if (it.autoLiveMoodEnabled) pose else AnyaPoseKey.HAPPY,
+                    emotionSnapshot = EmotionSnapshot(
+                        currentEmotion = if (it.autoLiveMoodEnabled) mood else AnyaEmotion.HAPPY,
+                        previousEmotion = it.emotionSnapshot.currentEmotion,
+                        intensity = 0.8f,
+                        transitionProgress = 1f,
+                        reason = "Returned from camera blanket peek",
+                    ),
+                )
+            }
+        }
+    }
+
+    fun submitAskAnya() {
+        val prompt = _uiState.value.askAnyaInput.trim()
+        if (prompt.isEmpty()) return
+        _uiState.update { it.copy(askAnyaInput = "") }
+
+        // Check for Hide / Don't Disturb / Come Out commands first!
+        val visCmd = AnyaBuddyBrain.parseVisibilityCommand(prompt)
+        if (handleVisibilityCommand(visCmd)) return
+
+        // Check for Space Suit / Rocket launch-pad & "3 2 1" countdown commands!
+        val flightCmd = AnyaTravelPlanner.parseFlightCommand(prompt)
+        if (handleFlightCommand(flightCmd)) return
+
+        _uiState.update {
+            it.copy(
+                isCrying = false,
+                isFainted = false,
+                companionPreviewMode = CompanionPreviewMode.LIVE,
+                specialPoseOverride = AnyaPoseKey.CURIOUS,
+                buddySpeechBubble = "Hmm... let me think!",
+                emotionSnapshot = it.emotionSnapshot.copy(
+                    currentEmotion = AnyaEmotion.CURIOUS,
+                    previousEmotion = it.emotionSnapshot.currentEmotion,
+                    intensity = 0.8f,
+                    reason = "Thinking about your question",
+                ),
+            )
+        }
+        val hook = onAskAnyaPrompt
+        if (hook != null) {
+            hook(prompt)
+        } else {
+            speakAgentReply("I heard you ask: $prompt!", AnyaEmotion.HAPPY)
+        }
+    }
+
+    fun handleFlightCommand(command: AnyaFlightCommand): Boolean {
+        when (command) {
+            AnyaFlightCommand.NONE -> return false
+            AnyaFlightCommand.PREPARE_FLIGHT -> {
+                buddyRecoveryJob?.cancel()
+                val bubble = "Space suit ON! Sitting in rocket! Say \"3 2 1\"! 🚀"
+                val spoken = "Aye aye captain! Space suit is on and I am sitting in the rocket! Count down three, two, one when you're ready!"
+                _uiState.update {
+                    it.copy(
+                        isCrying = false,
+                        isFainted = false,
+                        isFlightReady = true,
+                        isLaunchingRocket = false,
+                        companionPreviewMode = CompanionPreviewMode.LIVE,
+                        specialPoseOverride = AnyaPoseKey.EXCITED,
+                        buddySpeechBubble = bubble,
+                        statusBanner = "Anya suited up and hopped into her rocket! Say \"3 2 1\" to blast off.",
+                        emotionSnapshot = EmotionSnapshot(
+                            currentEmotion = AnyaEmotion.EXCITED,
+                            previousEmotion = it.emotionSnapshot.currentEmotion,
+                            intensity = 0.95f,
+                            transitionProgress = 1f,
+                            reason = "Command: Prepare for flight",
+                        ),
+                    )
+                }
+                AnyaOverlayStateBus.requestFlightCommand(AnyaFlightCommand.PREPARE_FLIGHT)
+                speakWithSmartOfflineRouting(
+                    SpeechRequest(
+                        text = spoken,
+                        sampleId = "buddy_flight_ready",
+                        profile = _uiState.value.draftProfile,
+                        emotion = AnyaEmotion.EXCITED,
+                        previousEmotion = _uiState.value.emotionSnapshot.previousEmotion,
+                        emotionIntensity = 0.95f,
+                        priority = SpeechPriorityTier.USER_DIRECT,
+                    )
+                )
+                return true
+            }
+            AnyaFlightCommand.LAUNCH_COUNTDOWN -> {
+                buddyRecoveryJob?.cancel()
+                val bubble = "3... 2... 1... BLAST OFF!! 🚀✨"
+                val spoken = "Three, two, one, blast off! Weee, look at me flying to space!"
+                _uiState.update {
+                    it.copy(
+                        isCrying = false,
+                        isFainted = false,
+                        isFlightReady = true,
+                        isLaunchingRocket = true,
+                        companionPreviewMode = CompanionPreviewMode.LIVE,
+                        specialPoseOverride = AnyaPoseKey.EXCITED,
+                        buddySpeechBubble = bubble,
+                        statusBanner = "LIFTOFF! Anya blasted off in her rocket!",
+                        emotionSnapshot = EmotionSnapshot(
+                            currentEmotion = AnyaEmotion.EXCITED,
+                            previousEmotion = it.emotionSnapshot.currentEmotion,
+                            intensity = 1.0f,
+                            transitionProgress = 1f,
+                            reason = "Command: 3 2 1 Blast Off",
+                        ),
+                    )
+                }
+                AnyaOverlayStateBus.requestFlightCommand(AnyaFlightCommand.LAUNCH_COUNTDOWN)
+                speakWithSmartOfflineRouting(
+                    SpeechRequest(
+                        text = spoken,
+                        sampleId = "buddy_flight_launch",
+                        profile = _uiState.value.draftProfile,
+                        emotion = AnyaEmotion.EXCITED,
+                        previousEmotion = _uiState.value.emotionSnapshot.previousEmotion,
+                        emotionIntensity = 1.0f,
+                        priority = SpeechPriorityTier.USER_DIRECT,
+                    )
+                )
+                buddyRecoveryJob = viewModelScope.launch {
+                    kotlinx.coroutines.delay(4600L)
+                    val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                    val (calmMood, calmPose) = AnyaBuddyBrain.timeBasedMood(hour)
+                    _uiState.update {
+                        it.copy(
+                            isFlightReady = false,
+                            isLaunchingRocket = false,
+                            buddySpeechBubble = null,
+                            specialPoseOverride = if (it.autoLiveMoodEnabled) calmPose else null,
+                            emotionSnapshot = it.emotionSnapshot.copy(
+                                currentEmotion = if (it.autoLiveMoodEnabled) calmMood else AnyaEmotion.HAPPY,
+                                reason = "Safely parachuted back from space",
+                            ),
+                        )
+                    }
+                }
+                return true
+            }
+            AnyaFlightCommand.PARACHUTE_DROP_IN -> {
+                triggerParachuteDropIn(heardPhrase = "")
+                return true
+            }
+        }
+    }
+
+    fun updateWakeWordState(state: VoiceWakeState) {
+        _uiState.update { it.copy(wakeWordState = state) }
+    }
+
+    fun updateWakeTranscript(text: String) {
+        _uiState.update { it.copy(lastHeardTranscript = text.take(120)) }
+    }
+
+    fun updateOwnerNameInput(name: String) {
+        _uiState.update { it.copy(ownerNameInput = name.take(32)) }
+    }
+
+    fun saveOwnerName() {
+        val cleaned = OwnerFingerprintGuard.normalizeOwnerName(_uiState.value.ownerNameInput)
+        viewModelScope.launch {
+            prefsStore.saveOwnerName(cleaned)
+            val statusMsg = if (cleaned.isNotEmpty()) {
+                "Saved! Anya will now call you $cleaned."
+            } else {
+                "Owner name cleared. Anya will say \"main user\" until you enter a name."
+            }
+            val bubble = if (cleaned.isNotEmpty()) {
+                "Got it! I'll remember you're $cleaned! ✨"
+            } else {
+                null
+            }
+            _uiState.update {
+                it.copy(
+                    savedOwnerName = cleaned,
+                    ownerNameInput = cleaned,
+                    statusBanner = statusMsg,
+                    buddySpeechBubble = bubble ?: it.buddySpeechBubble,
+                )
+            }
+            if (cleaned.isNotEmpty()) {
+                speakWithSmartOfflineRouting(
+                    SpeechRequest(
+                        text = "Okay! I'll call you $cleaned from now on!",
+                        sampleId = "owner_name_saved",
+                        profile = _uiState.value.draftProfile,
+                        emotion = AnyaEmotion.HAPPY,
+                        previousEmotion = _uiState.value.emotionSnapshot.previousEmotion,
+                        emotionIntensity = 0.8f,
+                        priority = SpeechPriorityTier.USER_DIRECT,
+                    )
+                )
+            }
+        }
+    }
+
+    fun triggerParachuteDropIn(heardPhrase: String = "") {
+        buddyRecoveryJob?.cancel()
+        val ownerName = OwnerFingerprintGuard.normalizeOwnerName(
+            _uiState.value.savedOwnerName.ifBlank { _uiState.value.ownerNameInput }
+        )
+        val bubble = when {
+            heardPhrase.isNotBlank() && ownerName.isNotEmpty() ->
+                "You called \"$heardPhrase\", $ownerName! Parachute landing! 🪂"
+            heardPhrase.isNotBlank() ->
+                "You called \"$heardPhrase\"! Parachute landing! 🪂"
+            ownerName.isNotEmpty() ->
+                "Coming in hot, $ownerName! Parachute landing! 🪂"
+            else ->
+                "Coming in hot! Parachute landing! 🪂"
+        }
+        val spoken = when {
+            heardPhrase.isNotBlank() && ownerName.isNotEmpty() ->
+                "Hehe, you called me, $ownerName! Coming down with my parachute!"
+            heardPhrase.isNotBlank() ->
+                "Hehe, you called me! Coming down with my parachute!"
+            ownerName.isNotEmpty() ->
+                "Weee! Popping in with my parachute for you, $ownerName!"
+            else ->
+                "Weee! Popping in with my parachute!"
+        }
+        _uiState.update {
+            it.copy(
+                isCrying = false,
+                isFainted = false,
+                isFlightReady = false,
+                isLaunchingRocket = false,
+                isParachuteDropping = true,
+                companionPreviewMode = CompanionPreviewMode.LIVE,
+                specialPoseOverride = AnyaPoseKey.EXCITED,
+                buddySpeechBubble = bubble,
+                statusBanner = bubble,
+                emotionSnapshot = EmotionSnapshot(
+                    currentEmotion = AnyaEmotion.EXCITED,
+                    previousEmotion = it.emotionSnapshot.currentEmotion,
+                    intensity = 0.94f,
+                    transitionProgress = 1f,
+                    reason = "Voice wake parachute drop",
+                ),
+            )
+        }
+        AnyaOverlayStateBus.updateCompanion(
+            emotion = AnyaEmotion.EXCITED,
+            pose = AnyaPoseKey.EXCITED,
+            speechBubbleText = bubble,
+            isCrying = false,
+            isFainted = false,
+        )
+        AnyaOverlayStateBus.requestFlightCommand(AnyaFlightCommand.PARACHUTE_DROP_IN)
+        speakWithSmartOfflineRouting(
+            SpeechRequest(
+                text = spoken,
+                sampleId = "buddy_parachute_drop",
+                profile = _uiState.value.draftProfile,
+                emotion = AnyaEmotion.EXCITED,
+                previousEmotion = _uiState.value.emotionSnapshot.previousEmotion,
+                emotionIntensity = 0.92f,
+                priority = SpeechPriorityTier.USER_DIRECT,
+            )
+        )
+        buddyRecoveryJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(3400L)
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            val (calmMood, calmPose) = AnyaBuddyBrain.timeBasedMood(hour)
+            _uiState.update {
+                it.copy(
+                    isParachuteDropping = false,
+                    buddySpeechBubble = null,
+                    specialPoseOverride = if (it.autoLiveMoodEnabled) calmPose else AnyaPoseKey.HAPPY,
+                    emotionSnapshot = it.emotionSnapshot.copy(
+                        currentEmotion = if (it.autoLiveMoodEnabled) calmMood else AnyaEmotion.HAPPY,
+                        reason = "Landed safely from parachute",
+                    ),
+                )
+            }
+        }
+    }
+
+    fun handleOwnerCheckResult(status: OwnerGuardStatus, detail: String) {
+        buddyRecoveryJob?.cancel()
+        val ownerName = OwnerFingerprintGuard.normalizeOwnerName(
+            _uiState.value.savedOwnerName.ifBlank { _uiState.value.ownerNameInput }
+        )
+        val bubble: String
+        val spoken: String
+        val emotion: AnyaEmotion
+        val pose: AnyaPoseKey
+        when (status) {
+            OwnerGuardStatus.VERIFIED_OWNER -> {
+                bubble = OwnerFingerprintGuard.verifiedBubble(ownerName)
+                spoken = OwnerFingerprintGuard.verifiedSpoken(ownerName)
+                emotion = AnyaEmotion.HAPPY
+                pose = AnyaPoseKey.HAPPY
+            }
+            OwnerGuardStatus.INTRUDER_ALERT -> {
+                bubble = OwnerFingerprintGuard.strangerBubble(ownerName)
+                spoken = OwnerFingerprintGuard.strangerSpoken(ownerName)
+                emotion = AnyaEmotion.SURPRISED
+                pose = AnyaPoseKey.ANNOYED
+            }
+            OwnerGuardStatus.UNAVAILABLE, OwnerGuardStatus.IDLE -> {
+                _uiState.update {
+                    it.copy(ownerGuardStatus = status, ownerGuardNote = detail, statusBanner = detail)
+                }
+                return
+            }
+        }
+        _uiState.update {
+            it.copy(
+                ownerGuardStatus = status,
+                ownerGuardNote = detail,
+                isCrying = false,
+                isFainted = false,
+                isParachuteDropping = true,
+                companionPreviewMode = CompanionPreviewMode.LIVE,
+                specialPoseOverride = pose,
+                buddySpeechBubble = bubble,
+                statusBanner = detail,
+                emotionSnapshot = EmotionSnapshot(
+                    currentEmotion = emotion,
+                    previousEmotion = it.emotionSnapshot.currentEmotion,
+                    intensity = 0.95f,
+                    transitionProgress = 1f,
+                    reason = "Owner fingerprint check: ${status.badge}",
+                ),
+            )
+        }
+        AnyaOverlayStateBus.updateCompanion(
+            emotion = emotion,
+            pose = pose,
+            speechBubbleText = bubble,
+            isCrying = false,
+            isFainted = false,
+        )
+        AnyaOverlayStateBus.requestFlightCommand(AnyaFlightCommand.PARACHUTE_DROP_IN)
+        speakWithSmartOfflineRouting(
+            SpeechRequest(
+                text = spoken,
+                sampleId = if (status == OwnerGuardStatus.VERIFIED_OWNER) "owner_verified" else "owner_intruder",
+                profile = _uiState.value.draftProfile,
+                emotion = emotion,
+                previousEmotion = _uiState.value.emotionSnapshot.previousEmotion,
+                emotionIntensity = 0.95f,
+                priority = SpeechPriorityTier.SAFETY_CRITICAL,
+            )
+        )
+        buddyRecoveryJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(4200L)
+            _uiState.update {
+                it.copy(
+                    isParachuteDropping = false,
+                    buddySpeechBubble = if (status == OwnerGuardStatus.INTRUDER_ALERT) it.buddySpeechBubble else null,
+                )
+            }
+        }
+    }
+
+    fun handleBuddyHitAt(normX: Float, normY: Float) {
+        val zone = AnyaBuddyBrain.classifyHitZone(normX, normY)
+        val now = System.currentTimeMillis()
+        if (zone == lastBuddyHitZone && now - lastBuddyHitMs < 1800L) {
+            recentBuddyHitCount++
+        } else {
+            lastBuddyHitZone = zone
+            recentBuddyHitCount = 1
+        }
+        lastBuddyHitMs = now
+        handleBuddyHitZone(zone, recentBuddyHitCount)
+    }
+
+    fun handleBuddyHitZone(zone: AnyaHitZone, recentCount: Int) {
+        val reaction = AnyaBuddyBrain.reactToHit(zone, recentCount)
+        applyBuddyReaction(
+            reaction = reaction,
+            priority = if (reaction.isCrying) SpeechPriorityTier.USER_DIRECT else SpeechPriorityTier.COMPANION_CHAT,
+            zoneLabel = zone.label,
+        )
+    }
+
+    fun handleHeavyShake() {
+        val reaction = AnyaBuddyBrain.reactToHeavyShake()
+        applyBuddyReaction(
+            reaction = reaction,
+            priority = SpeechPriorityTier.SAFETY_CRITICAL,
+            zoneLabel = "Shaken",
+        )
+    }
+
+    fun setDragBehavior(behavior: AnyaDragBehavior) {
+        val bubble = when (behavior) {
+            AnyaDragBehavior.FLYING_LEFT, AnyaDragBehavior.FLYING_RIGHT ->
+                AnyaBuddyBrain.reactToFlightStart(behavior == AnyaDragBehavior.FLYING_RIGHT).bubbleText
+            AnyaDragBehavior.HANGING -> AnyaBuddyBrain.reactToHanging().bubbleText
+            AnyaDragBehavior.CLINGING_LEFT, AnyaDragBehavior.CLINGING_RIGHT -> "Peek! Holding the edge~"
+            AnyaDragBehavior.IDLE -> null
+        }
+        _uiState.update { state ->
+            state.copy(
+                dragBehavior = behavior,
+                buddySpeechBubble = bubble ?: if (state.isCrying || state.isFainted) state.buddySpeechBubble else null,
+                specialPoseOverride = when (behavior) {
+                    AnyaDragBehavior.FLYING_LEFT, AnyaDragBehavior.FLYING_RIGHT -> AnyaPoseKey.EXCITED
+                    AnyaDragBehavior.HANGING -> AnyaPoseKey.SURPRISED
+                    AnyaDragBehavior.CLINGING_LEFT, AnyaDragBehavior.CLINGING_RIGHT -> AnyaPoseKey.PEEK_EDGE
+                    AnyaDragBehavior.IDLE -> state.specialPoseOverride
+                },
+            )
+        }
+    }
+
+    private fun applyBuddyReaction(
+        reaction: AnyaBuddyReaction,
+        priority: SpeechPriorityTier,
+        zoneLabel: String,
+    ) {
+        buddyRecoveryJob?.cancel()
+        val prev = _uiState.value.emotionSnapshot.currentEmotion
+        _uiState.update {
+            it.copy(
+                companionPreviewMode = CompanionPreviewMode.LIVE,
+                specialPoseOverride = reaction.pose,
+                buddySpeechBubble = reaction.bubbleText,
+                isCrying = reaction.isCrying,
+                isFainted = reaction.isFainted,
+                lastHitZoneLabel = zoneLabel,
+                emotionSnapshot = EmotionSnapshot(
+                    currentEmotion = reaction.emotion,
+                    previousEmotion = prev,
+                    intensity = if (reaction.isFainted || reaction.isCrying) 0.95f else reaction.emotion.defaultIntensity,
+                    transitionProgress = 1f,
+                    reason = "Buddy reaction: $zoneLabel",
+                ),
+            )
+        }
+        speakWithSmartOfflineRouting(
+            SpeechRequest(
+                text = reaction.spokenLine,
+                sampleId = "buddy_${zoneLabel.lowercase(Locale.US)}_${if (reaction.isFainted) "faint" else if (reaction.isCrying) "cry" else "tap"}",
+                profile = _uiState.value.draftProfile,
+                emotion = reaction.emotion,
+                previousEmotion = prev,
+                emotionIntensity = if (reaction.isFainted || reaction.isCrying) 0.95f else 0.8f,
+                priority = priority,
+            )
+        )
+        buddyRecoveryJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(reaction.durationMs)
+            val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+            val (calmEmotion, calmPose) = AnyaBuddyBrain.timeBasedMood(hour)
+            _uiState.update {
+                it.copy(
+                    isCrying = false,
+                    isFainted = false,
+                    buddySpeechBubble = null,
+                    specialPoseOverride = if (it.autoLiveMoodEnabled) calmPose else null,
+                    emotionSnapshot = it.emotionSnapshot.copy(
+                        currentEmotion = if (it.autoLiveMoodEnabled) calmEmotion else it.emotionSnapshot.currentEmotion,
+                        reason = "Recovered from $zoneLabel",
+                    ),
+                )
+            }
+        }
+    }
+
     fun patAnya() {
         val cycle = listOf(AnyaEmotion.HAPPY, AnyaEmotion.PLAYFUL, AnyaEmotion.SHY, AnyaEmotion.SURPRISED)
         val nextEmotion = cycle[patCycleIndex % cycle.size]
@@ -1315,6 +1998,9 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
             it.copy(
                 companionPreviewMode = CompanionPreviewMode.LIVE,
                 specialPoseOverride = null,
+                isCrying = false,
+                isFainted = false,
+                buddySpeechBubble = nextEmotion.sampleLine,
                 emotionSnapshot = EmotionSnapshot(
                     currentEmotion = nextEmotion,
                     previousEmotion = prev,
@@ -1328,8 +2014,15 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
     }
 
     fun previewEmotionForCompanion(emotion: AnyaEmotion) {
+        buddyRecoveryJob?.cancel()
         _uiState.update {
-            it.copy(companionPreviewMode = CompanionPreviewMode.LIVE, specialPoseOverride = null)
+            it.copy(
+                companionPreviewMode = CompanionPreviewMode.LIVE,
+                specialPoseOverride = null,
+                isCrying = false,
+                isFainted = false,
+                buddySpeechBubble = emotion.sampleLine,
+            )
         }
         previewEmotion(emotion)
     }
@@ -1412,17 +2105,22 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
     fun speakAgentReply(text: String, emotion: AnyaEmotion) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        buddyRecoveryJob?.cancel()
         val state = _uiState.value
         val prev = state.emotionSnapshot.currentEmotion
         val intensity = emotion.defaultIntensity
         _uiState.update {
             it.copy(
+                isCrying = false,
+                isFainted = false,
+                specialPoseOverride = AnyaPoseKey.forEmotion(emotion),
+                buddySpeechBubble = trimmed.take(96),
                 emotionSnapshot = EmotionSnapshot(
                     currentEmotion = emotion,
                     previousEmotion = prev,
                     intensity = intensity,
                     transitionProgress = 1f,
-                    reason = "SKYDIVE reply",
+                    reason = "ANYADIVE reply",
                 ),
             )
         }
@@ -1437,6 +2135,10 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
                 priority = SpeechPriorityTier.TASK_STATUS,
             )
         )
+        buddyRecoveryJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(5200L)
+            _uiState.update { it.copy(buddySpeechBubble = null) }
+        }
     }
 
     fun openSystemTtsSettings() {

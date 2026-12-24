@@ -5,8 +5,12 @@ import com.example.voice_engine.AnyaEmotion
 enum class SkydiveActionType {
     SPEAK_ONLY,
     OPEN_APP,
+    OPEN_URL,
     TAP_TEXT,
     INPUT_TEXT,
+    CLICK_VIDEO_INDEX,
+    READ_VIDEO_CONTENT,
+    FACT_CHECK_IN_CHROME,
     SCROLL_DOWN,
     SCROLL_UP,
     PRESS_BACK,

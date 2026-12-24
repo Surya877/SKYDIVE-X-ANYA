@@ -4,12 +4,34 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Required on Android 11+ (API 30+) to discover installed TTS engines -->
+    <!-- Required on Android 11+ (API 30+) to discover TTS engines, speech recognizers, launchable apps, and browser handlers -->
     <queries>
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" />
+        </intent>
+        <package android:name="com.android.chrome" />
+        <package android:name="com.google.android.youtube" />
     </queries>
 
     <application
@@ -45,6 +67,15 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/skydive_accessibility_config" />
+        </service>
+
+        <service
+            android:name="com.example.overlay_engine.AnyaOverlayService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started floating companion overlay with real-time lip-sync and Edge Peek mode, controllable via persistent notification and in-app toggle." />
         </service>
     </application>
 

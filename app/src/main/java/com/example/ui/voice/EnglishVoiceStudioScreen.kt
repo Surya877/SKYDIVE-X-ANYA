@@ -67,6 +67,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data_layer.VoiceEvaluationEntity
 import com.example.ui.companion.AnyaCompanionTab
+import com.example.ui.settings.Phase7DeviceGuideCard
 import com.example.ui.skydive.SkydiveAgentTab
 import com.example.ui.skydive.SkydiveAgentViewModel
 import com.example.ui.theme.AmberSignal
@@ -91,7 +92,7 @@ fun EnglishVoiceStudioScreen(
     val evaluations by viewModel.evaluations.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableIntStateOf(0) }
 
-    val tabs = listOf("Voice", "Anya", "SKYDIVE", "Emotions", "Voices", "Log")
+    val tabs = listOf("Voice", "Anya", "ANYADIVE", "Emotions", "Voices", "Log")
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -275,6 +276,14 @@ fun EnglishVoiceStudioScreen(
                         lipSyncFrame = lipSyncFrame,
                         onPreviewEmotion = viewModel::previewEmotionForCompanion,
                         onPatAnya = viewModel::patAnya,
+                        onHitSprite = viewModel::handleBuddyHitAt,
+                        onHitZoneDirect = viewModel::handleBuddyHitZone,
+                        onHeavyShake = viewModel::handleHeavyShake,
+                        onVisibilityCommand = viewModel::handleVisibilityCommand,
+                        onToggleAutoMood = viewModel::toggleAutoLiveMood,
+                        onDragBehaviorChange = viewModel::setDragBehavior,
+                        onAskAnyaChange = viewModel::updateAskAnyaInput,
+                        onSubmitAskAnya = viewModel::submitAskAnya,
                         onSelectPreviewMode = viewModel::selectCompanionPreviewMode,
                         onSelectSpecialPose = viewModel::selectSpecialPose,
                         onSpeakGreeting = viewModel::previewActiveSample,
@@ -282,6 +291,12 @@ fun EnglishVoiceStudioScreen(
                         onImportCustomSprite = viewModel::importCustomSprite,
                         onResetCustomSprites = viewModel::resetCustomSprites,
                         onDismissBanner = viewModel::dismissBanner,
+                        onTriggerParachuteDrop = viewModel::triggerParachuteDropIn,
+                        onWakeWordStateChange = viewModel::updateWakeWordState,
+                        onWakeTranscript = viewModel::updateWakeTranscript,
+                        onOwnerCheckResult = viewModel::handleOwnerCheckResult,
+                        onOwnerNameChange = viewModel::updateOwnerNameInput,
+                        onSaveOwnerName = viewModel::saveOwnerName,
                     )
 
                     selectedTab == 2 -> SkydiveAgentTab(
@@ -302,6 +317,7 @@ fun EnglishVoiceStudioScreen(
                         uiState = uiState,
                         evaluations = evaluations,
                         viewModel = viewModel,
+                        onOpenAccessibilitySettings = skydiveViewModel::openAccessibilitySettings,
                     )
                 }
             }
@@ -855,6 +871,7 @@ private fun QualityLogTab(
     uiState: EnglishVoiceUiState,
     evaluations: List<VoiceEvaluationEntity>,
     viewModel: EnglishVoiceViewModel,
+    onOpenAccessibilitySettings: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -917,9 +934,20 @@ private fun QualityLogTab(
                 CapabilityBadgeRow("Phase 2 · 12 Emotions & Queue", true, "Cosine transitions + Smart Silence + 5-tier queue")
                 CapabilityBadgeRow("Phase 3 · Lip-Sync & Sprites", true, "15 transparent 240×240 RGBA sprites + PCM RMS sync")
                 CapabilityBadgeRow("Phase 4 · JA / TE Evaluation", true, "Separate cloud + sherpa-onnx + device voice checks")
-                CapabilityBadgeRow("Phase 5 · SKYDIVE Agent & Ollama LAN", true, "AccessibilityService + Gemini/Ollama + Safety Gate + STOP")
-                CapabilityBadgeRow("Phase 6 · Overlay & Real Peek Mode", false, "Held back until you approve Phase 5")
+                CapabilityBadgeRow("Phase 5 · ANYADIVE Agent & Ollama LAN", true, "AccessibilityService + Gemini/Ollama + Safety Gate + STOP")
+                CapabilityBadgeRow("Phase 6 · Overlay & Real Peek Mode", true, "Foreground Service + WindowManager + lip-sync bounce")
+                CapabilityBadgeRow("Phase 7 · Final Tests & Vivo T4 5G Guide", true, "Live readiness checks, icon & full checklist ready")
             }
+        }
+
+        // Phase 7: Live Device Readiness, Vivo T4 5G & Android 16 Guide, and Real-Device Checklist
+        item {
+            Phase7DeviceGuideCard(
+                installedSherpaModels = uiState.installedSherpaModels.size,
+                cachedNeuralClips = uiState.cachedClipCount,
+                onOpenTtsSettings = viewModel::openSystemTtsSettings,
+                onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+            )
         }
 
         if (evaluations.isEmpty()) {
