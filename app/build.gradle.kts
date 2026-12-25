@@ -1,4 +1,9 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URI
+import java.security.MessageDigest
+import org.gradle.api.GradleException
 
 plugins {
   alias(libs.plugins.android.application)
@@ -80,6 +85,75 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+val sherpaOnnxAarFile = file("libs/sherpa-onnx-2.0.4.aar")
+val sherpaOnnxExpectedSize = 58117176L
+val sherpaOnnxExpectedSha256 = "1a0408dd0b315e20c2f7a340476c56e5581e923f44e0dc38e9f7750640905efc"
+val sherpaOnnxDownloadUrl =
+  "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
+
+fun ensureSherpaOnnxAar(): File {
+  if (sherpaOnnxAarFile.exists() && sherpaOnnxAarFile.length() == sherpaOnnxExpectedSize) {
+    return sherpaOnnxAarFile
+  }
+  sherpaOnnxAarFile.parentFile?.mkdirs()
+  val tempFile = file("libs/sherpa-onnx-2.0.4.aar.part")
+  tempFile.delete()
+  logger.lifecycle("Downloading missing sherpa-onnx-2.0.4.aar from official GitHub release...")
+  var currentUrl = sherpaOnnxDownloadUrl
+  var redirects = 0
+  while (true) {
+    val conn = URI(currentUrl).toURL().openConnection() as HttpURLConnection
+    conn.instanceFollowRedirects = false
+    conn.connectTimeout = 20_000
+    conn.readTimeout = 60_000
+    conn.connect()
+    val code = conn.responseCode
+    if (code in listOf(301, 302, 303, 307, 308)) {
+      if (++redirects > 8) {
+        conn.disconnect()
+        throw GradleException("Too many redirects while downloading $sherpaOnnxDownloadUrl")
+      }
+      val location = conn.getHeaderField("Location")
+        ?: throw GradleException("Redirect missing Location header for $currentUrl")
+      conn.disconnect()
+      currentUrl = location
+      continue
+    }
+    if (code !in 200..299) {
+      conn.disconnect()
+      throw GradleException("Failed to download sherpa-onnx-2.0.4.aar (HTTP $code) from $currentUrl")
+    }
+    conn.inputStream.use { input ->
+      tempFile.outputStream().use { output -> input.copyTo(output) }
+    }
+    conn.disconnect()
+    break
+  }
+  val actualSha256 = MessageDigest.getInstance("SHA-256").let { digest ->
+    tempFile.inputStream().use { input ->
+      val buf = ByteArray(64 * 1024)
+      while (true) {
+        val read = input.read(buf)
+        if (read <= 0) break
+        digest.update(buf, 0, read)
+      }
+    }
+    digest.digest().joinToString("") { "%02x".format(it) }
+  }
+  if (tempFile.length() != sherpaOnnxExpectedSize || actualSha256 != sherpaOnnxExpectedSha256) {
+    tempFile.delete()
+    throw GradleException(
+      "Downloaded sherpa-onnx-2.0.4.aar failed integrity check (sha256=$actualSha256)."
+    )
+  }
+  if (sherpaOnnxAarFile.exists()) sherpaOnnxAarFile.delete()
+  if (!tempFile.renameTo(sherpaOnnxAarFile)) {
+    tempFile.copyTo(sherpaOnnxAarFile, overwrite = true)
+    tempFile.delete()
+  }
+  return sherpaOnnxAarFile
+}
+
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {
@@ -124,7 +198,7 @@ dependencies {
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
-  implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+  implementation(files(ensureSherpaOnnxAar()))
   implementation(libs.androidx.biometric)
   implementation(libs.commons.compress)
   // implementation(libs.play.services.location)
