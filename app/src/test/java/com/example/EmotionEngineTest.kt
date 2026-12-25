@@ -76,4 +76,14 @@ class EmotionEngineTest {
         assertTrue(start.speechRate < mid.speechRate)
         assertTrue(mid.speechRate < end.speechRate)
     }
+
+    @Test
+    fun autonomousEmotionInferenceMapsNaturalPhrasesWithoutManualSelection() {
+        assertEquals(AnyaEmotion.EXCITED, com.example.voice_engine.AutonomousEmotionInference.inferFromText("3 2 1 blast off rocket!").first)
+        assertEquals(AnyaEmotion.HAPPY, com.example.voice_engine.AutonomousEmotionInference.inferFromText("thank you so much, good job!").first)
+        assertEquals(AnyaEmotion.SLEEPY, com.example.voice_engine.AutonomousEmotionInference.inferFromText("good night time for bed").first)
+        assertEquals(AnyaEmotion.SAD, com.example.voice_engine.AutonomousEmotionInference.inferFromText("I had a really bad day, sorry").first)
+        assertEquals(AnyaEmotion.WORRIED, com.example.voice_engine.AutonomousEmotionInference.inferFromText("wait stop don't delete that!").first)
+        assertEquals(AnyaEmotion.CURIOUS, com.example.voice_engine.AutonomousEmotionInference.inferFromText("open youtube and search mrbeast").first)
+    }
 }

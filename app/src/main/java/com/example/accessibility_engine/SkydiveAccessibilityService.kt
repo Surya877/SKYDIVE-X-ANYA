@@ -108,11 +108,23 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     private fun findNodeByText(node: AccessibilityNodeInfo?, needle: String): AccessibilityNodeInfo? {
         if (node == null) return null
+        return findNodeByTextInternal(node, needle, allowEditable = false)
+            ?: findNodeByTextInternal(node, needle, allowEditable = true)
+    }
+
+    private fun findNodeByTextInternal(
+        node: AccessibilityNodeInfo?,
+        needle: String,
+        allowEditable: Boolean,
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
         val t = node.text?.toString()?.lowercase(Locale.US).orEmpty()
         val d = node.contentDescription?.toString()?.lowercase(Locale.US).orEmpty()
-        if (t.contains(needle) || d.contains(needle)) return node
+        if ((allowEditable || !node.isEditable) && (t.contains(needle) || d.contains(needle))) {
+            return node
+        }
         for (i in 0 until node.childCount) {
-            val found = findNodeByText(node.getChild(i), needle)
+            val found = findNodeByTextInternal(node.getChild(i), needle, allowEditable)
             if (found != null) return found
         }
         return null

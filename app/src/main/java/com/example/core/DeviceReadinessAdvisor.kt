@@ -54,14 +54,14 @@ object DeviceReadinessAdvisor {
         if (isVivoOrIqoo(manufacturer)) {
             add(
                 DeviceOptimizationTip(
-                    title = "Vivo / FuntouchOS Background Power",
-                    detail = "App Info → Battery → select \"Unrestricted\" (or enable High background power consumption) so Floating Anya stays alive when switching apps.",
+                    title = "Vivo / OriginOS Background Power",
+                    detail = "Settings → Apps → ANYADIVE → Battery → Background power consumption management → choose \"High background power usage\" (or \"Don't restrict\").",
                 )
             )
             add(
                 DeviceOptimizationTip(
-                    title = "Autostart & Recents Lock",
-                    detail = "Enable Autostart in App Info / iManager and tap the padlock icon on ANYADIVE in Recents so system cleanup does not close the overlay.",
+                    title = "Autostart & Recents Lock (OriginOS)",
+                    detail = "Open iManager (or Settings → Apps → ANYADIVE → Permissions) to turn on Autostart / Associated startup, then pull down on ANYADIVE in Recents (or tap ⋮) to Lock it.",
                 )
             )
         } else {

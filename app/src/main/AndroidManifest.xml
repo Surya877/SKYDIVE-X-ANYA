@@ -7,6 +7,7 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
@@ -32,6 +33,7 @@
         </intent>
         <package android:name="com.android.chrome" />
         <package android:name="com.google.android.youtube" />
+        <package android:name="com.whatsapp" />
     </queries>
 
     <application
@@ -72,10 +74,10 @@
         <service
             android:name="com.example.overlay_engine.AnyaOverlayService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|microphone">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-started floating companion overlay with real-time lip-sync and Edge Peek mode, controllable via persistent notification and in-app toggle." />
+                android:value="User-started floating companion overlay with real-time lip-sync, Edge Peek mode, and user-toggled voice commands, controllable via persistent notification and in-app toggle." />
         </service>
     </application>
 

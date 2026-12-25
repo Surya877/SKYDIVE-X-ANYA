@@ -172,22 +172,28 @@ class SkydiveAgentViewModel(
         }
         val flightCmd = AnyaTravelPlanner.parseFlightCommand(goal)
         if (flightCmd != AnyaFlightCommand.NONE && flightCommandCallback?.invoke(flightCmd) == true) {
-            appendLog(
-                SkydiveLogStatus.EXECUTED,
-                if (flightCmd == AnyaFlightCommand.PREPARE_FLIGHT) {
-                    "Anya suited up & hopped into her rocket (waiting for 3 2 1!)"
-                } else {
-                    "3... 2... 1... Anya blasted off in her rocket!"
-                },
-            )
+            val (logMsg, bannerMsg) = when (flightCmd) {
+                AnyaFlightCommand.PREPARE_FLIGHT ->
+                    "Anya suited up & hopped into her rocket (waiting for 3 2 1!)" to
+                        "Space suit ON! Sitting in rocket — say \"3 2 1\" to blast off!"
+                AnyaFlightCommand.LAUNCH_COUNTDOWN ->
+                    "3... 2... 1... Anya blasted off in her rocket!" to
+                        "LIFTOFF!! Anya launched straight into space!"
+                AnyaFlightCommand.ENTER_MOVIE_COUCH ->
+                    "Anya brought her sofa & popcorn for movie/reels time!" to
+                        "Movie Night ON! Sofa & popcorn ready!"
+                AnyaFlightCommand.EXIT_MOVIE_COUCH ->
+                    "Anya put away her sofa and popcorn." to
+                        "Finished watching — back to normal mode!"
+                AnyaFlightCommand.PARACHUTE_DROP_IN,
+                AnyaFlightCommand.NONE,
+                -> "Anya parachuted in!" to "Parachute drop!"
+            }
+            appendLog(SkydiveLogStatus.EXECUTED, logMsg)
             _uiState.update {
                 it.copy(
                     commandInput = if (overrideText == null) "" else it.commandInput,
-                    statusBanner = if (flightCmd == AnyaFlightCommand.PREPARE_FLIGHT) {
-                        "Space suit ON! Sitting in rocket — say \"3 2 1\" to blast off!"
-                    } else {
-                        "LIFTOFF!! Anya launched straight into space!"
-                    },
+                    statusBanner = bannerMsg,
                 )
             }
             return
@@ -255,6 +261,7 @@ class SkydiveAgentViewModel(
                 }
                 SkydiveRiskLevel.CONFIRM_REQUIRED -> {
                     appendLog(SkydiveLogStatus.WAITING_CONFIRM, "Paused for approval: ${step.description}")
+                    AnyaOverlayStateBus.setPendingVoiceApproval(true)
                     _uiState.update {
                         it.copy(
                             isExecuting = false,
@@ -262,12 +269,13 @@ class SkydiveAgentViewModel(
                             remainingSteps = queue.toList(),
                         )
                     }
-                    speakCallback?.invoke("Wait a second. Should I go ahead and ${step.description}?", AnyaEmotion.WORRIED)
+                    speakCallback?.invoke("Ready! ${step.description}. Say yes send it, or no cancel.", AnyaEmotion.WORRIED)
                     return
                 }
                 SkydiveRiskLevel.SAFE -> {
                     val shouldContinue = runSingleStep(step)
                     if (!shouldContinue) {
+                        AnyaOverlayStateBus.setPendingVoiceApproval(false)
                         _uiState.update { it.copy(isExecuting = false, pendingConfirmStep = null, remainingSteps = emptyList()) }
                         return
                     }
@@ -281,15 +289,20 @@ class SkydiveAgentViewModel(
     fun approvePendingStep() {
         val step = _uiState.value.pendingConfirmStep ?: return
         val rest = _uiState.value.remainingSteps
+        AnyaOverlayStateBus.setPendingVoiceApproval(false)
         viewModelScope.launch {
             _uiState.update { it.copy(pendingConfirmStep = null, remainingSteps = emptyList(), isExecuting = true) }
             runSingleStep(step)
+            if (step.target.equals("Send", ignoreCase = true)) {
+                speakCallback?.invoke("Sent!", AnyaEmotion.HAPPY)
+            }
             executeStepsQueue(rest)
         }
     }
 
     fun cancelPendingStep() {
         val step = _uiState.value.pendingConfirmStep ?: return
+        AnyaOverlayStateBus.setPendingVoiceApproval(false)
         appendLog(SkydiveLogStatus.SKIPPED, "User declined: ${step.description}")
         _uiState.update {
             it.copy(
@@ -314,7 +327,10 @@ class SkydiveAgentViewModel(
                 if (ok) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
                 "${if (ok) "Done" else "Could not find app"}: ${step.description}",
             )
-            return true
+            if (!ok) {
+                speakCallback?.invoke("I couldn't open that app. Make sure it's installed!", AnyaEmotion.WORRIED)
+            }
+            return ok
         }
         if (step.type == SkydiveActionType.OPEN_URL) {
             val ok = SkydiveAccessibilityService.openUrlWithContext(appCtx, step.value, step.target)
@@ -394,8 +410,17 @@ class SkydiveAgentViewModel(
             }
             return true
         }
+        val isChatFlowStep = step.type == SkydiveActionType.TAP_TEXT && (
+            step.target.equals("Send", ignoreCase = true) ||
+                step.target.equals("Search", ignoreCase = true) ||
+                step.description.startsWith("Open chat with ", ignoreCase = true)
+            )
+        val isCriticalInput = step.type == SkydiveActionType.INPUT_TEXT && (
+            step.description.startsWith("Draft message", ignoreCase = true) ||
+                step.description.startsWith("Search contact", ignoreCase = true)
+            )
         if (step.type == SkydiveActionType.TAP_TEXT) {
-            val bounds = service.findTargetBoundsByText(step.target)
+            val bounds = if (isChatFlowStep) null else service.findTargetBoundsByText(step.target)
             if (bounds != null && AnyaOverlayStateBus.state.value.isServiceRunning) {
                 AnyaOverlayStateBus.requestTravelAndTap(
                     targetX = bounds.centerX().toFloat(),
@@ -425,6 +450,13 @@ class SkydiveAgentViewModel(
             if (ok) SkydiveLogStatus.EXECUTED else SkydiveLogStatus.ERROR,
             "${if (ok) "Done" else "Could not run"}: ${step.description}",
         )
+        if (!ok && (isChatFlowStep || isCriticalInput)) {
+            speakCallback?.invoke(
+                "I couldn't find ${step.target} on screen, so I stopped safely.",
+                AnyaEmotion.WORRIED,
+            )
+            return false
+        }
         return true
     }
 
@@ -443,6 +475,7 @@ class SkydiveAgentViewModel(
 
     fun triggerEmergencyStop() {
         SkydiveAccessibilityService.triggerEmergencyStop()
+        AnyaOverlayStateBus.setPendingVoiceApproval(false)
         appendLog(SkydiveLogStatus.STOPPED, "EMERGENCY STOP activated — all actions halted.")
         _uiState.update {
             it.copy(

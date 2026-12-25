@@ -126,4 +126,32 @@ class AnyaBuddyBehaviorTest {
         assertEquals(first, second)
         assertEquals(second, third)
     }
+
+    @Test
+    fun dragBehaviorSmootherPreventsRapidFlickering() {
+        val smoother = com.example.anya_companion.DragBehaviorSmoother(
+            minHoldMs = 380L,
+            emaAlpha = 0.24f,
+            flyEnterSpeed = 680f,
+            flyExitSpeed = 320f,
+        )
+        // Gentle start -> HANGING
+        val b0 = smoother.update(100f, 0f, nearTop = false, nearLeftEdge = false, nearRightEdge = false, nowMs = 0L)
+        assertEquals(AnyaDragBehavior.HANGING, b0)
+
+        // Single brief spike inside hold window must NOT flicker immediately
+        val b1 = smoother.update(1800f, 0f, nearTop = false, nearLeftEdge = false, nearRightEdge = false, nowMs = 40L)
+        assertEquals(AnyaDragBehavior.HANGING, b1)
+
+        // Sustained fast drag right past hold window smoothly enters FLYING_RIGHT
+        var latest = b1
+        for (i in 1..6) {
+            latest = smoother.update(1800f, 0f, nearTop = false, nearLeftEdge = false, nearRightEdge = false, nowMs = 40L + i * 80L)
+        }
+        assertEquals(AnyaDragBehavior.FLYING_RIGHT, latest)
+
+        // Sudden single opposite jitter inside cooldown must NOT snap to FLYING_LEFT
+        val jitter = smoother.update(-900f, 0f, nearTop = false, nearLeftEdge = false, nearRightEdge = false, nowMs = 560L)
+        assertEquals(AnyaDragBehavior.FLYING_RIGHT, jitter)
+    }
 }

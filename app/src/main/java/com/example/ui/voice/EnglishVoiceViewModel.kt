@@ -29,6 +29,7 @@ import com.example.data_layer.VoiceEvaluationRepository
 import com.example.data_layer.VoicePreferencesStore
 import com.example.voice_engine.AnyaEmotion
 import com.example.voice_engine.AnyaLanguage
+import com.example.voice_engine.AutonomousEmotionInference
 import com.example.voice_engine.CoreOfflineNeuralPhrases
 import com.example.voice_engine.EmotionMetadataParser
 import com.example.voice_engine.EmotionSnapshot
@@ -1538,35 +1539,55 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
         val prompt = _uiState.value.askAnyaInput.trim()
         if (prompt.isEmpty()) return
         _uiState.update { it.copy(askAnyaInput = "") }
+        handleVoiceCommand(prompt, fromOverlayService = false)
+    }
+
+    fun handleVoiceCommand(rawPrompt: String, fromOverlayService: Boolean = false) {
+        val prompt = com.example.ai_engine.SkydiveBrainClient.stripWakeWordPrefix(rawPrompt).ifBlank { rawPrompt.trim() }
+        if (prompt.isEmpty()) return
 
         // Check for Hide / Don't Disturb / Come Out commands first!
         val visCmd = AnyaBuddyBrain.parseVisibilityCommand(prompt)
         if (handleVisibilityCommand(visCmd)) return
 
-        // Check for Space Suit / Rocket launch-pad & "3 2 1" countdown commands!
+        // Check for Space Suit / Rocket launch-pad & "3 2 1" / "1 2 3" countdown commands!
         val flightCmd = AnyaTravelPlanner.parseFlightCommand(prompt)
         if (handleFlightCommand(flightCmd)) return
 
+        // Autonomous emotion reacts directly to what the user said!
+        val (autoEmotion, reason) = AutonomousEmotionInference.inferFromText(prompt, fallback = AnyaEmotion.CURIOUS)
         _uiState.update {
             it.copy(
                 isCrying = false,
                 isFainted = false,
                 companionPreviewMode = CompanionPreviewMode.LIVE,
-                specialPoseOverride = AnyaPoseKey.CURIOUS,
-                buddySpeechBubble = "Hmm... let me think!",
-                emotionSnapshot = it.emotionSnapshot.copy(
-                    currentEmotion = AnyaEmotion.CURIOUS,
+                specialPoseOverride = AnyaPoseKey.forEmotion(autoEmotion),
+                buddySpeechBubble = if (fromOverlayService) it.buddySpeechBubble else "Got it! Let me handle that~",
+                emotionSnapshot = EmotionSnapshot(
+                    currentEmotion = autoEmotion,
                     previousEmotion = it.emotionSnapshot.currentEmotion,
-                    intensity = 0.8f,
-                    reason = "Thinking about your question",
+                    intensity = autoEmotion.defaultIntensity,
+                    transitionProgress = 1f,
+                    reason = reason,
                 ),
             )
         }
         val hook = onAskAnyaPrompt
+        if (fromOverlayService) {
+            // Single-step fast intents already executed immediately in AnyaOverlayService;
+            // still route multi-step or AI plans through SkydiveAgentViewModel!
+            val fastPlan = com.example.ai_engine.SkydiveBrainClient.buildLocalFastPlan(prompt)
+            if (fastPlan != null && fastPlan.steps.size == 1) {
+                speakAgentReply(fastPlan.spokenReply, fastPlan.emotion)
+            } else if (hook != null) {
+                hook(prompt)
+            }
+            return
+        }
         if (hook != null) {
             hook(prompt)
         } else {
-            speakAgentReply("I heard you ask: $prompt!", AnyaEmotion.HAPPY)
+            speakAgentReply("I heard you say: $prompt!", autoEmotion)
         }
     }
 
@@ -1666,6 +1687,61 @@ class EnglishVoiceViewModel @JvmOverloads constructor(
             }
             AnyaFlightCommand.PARACHUTE_DROP_IN -> {
                 triggerParachuteDropIn(heardPhrase = "")
+                return true
+            }
+            AnyaFlightCommand.ENTER_MOVIE_COUCH -> {
+                buddyRecoveryJob?.cancel()
+                val bubble = "Ooh movie time! Brought my sofa & popcorn! 🍿"
+                val spoken = "Yay! Movie time! I brought my cozy sofa and buttered popcorn to watch with you!"
+                _uiState.update {
+                    it.copy(
+                        isCrying = false,
+                        isFainted = false,
+                        isFlightReady = false,
+                        isLaunchingRocket = false,
+                        companionPreviewMode = CompanionPreviewMode.LIVE,
+                        specialPoseOverride = AnyaPoseKey.HAPPY,
+                        buddySpeechBubble = bubble,
+                        statusBanner = "Movie / Reels Couch Mode ON — Anya brought her sofa & popcorn!",
+                        emotionSnapshot = EmotionSnapshot(
+                            currentEmotion = AnyaEmotion.HAPPY,
+                            previousEmotion = it.emotionSnapshot.currentEmotion,
+                            intensity = 0.90f,
+                            transitionProgress = 1f,
+                            reason = "Watching movies / reels together",
+                        ),
+                    )
+                }
+                AnyaOverlayStateBus.requestFlightCommand(AnyaFlightCommand.ENTER_MOVIE_COUCH)
+                speakWithSmartOfflineRouting(
+                    SpeechRequest(
+                        text = spoken,
+                        sampleId = "buddy_movie_couch",
+                        profile = _uiState.value.draftProfile,
+                        emotion = AnyaEmotion.HAPPY,
+                        previousEmotion = _uiState.value.emotionSnapshot.previousEmotion,
+                        emotionIntensity = 0.90f,
+                        priority = SpeechPriorityTier.USER_DIRECT,
+                    )
+                )
+                return true
+            }
+            AnyaFlightCommand.EXIT_MOVIE_COUCH -> {
+                buddyRecoveryJob?.cancel()
+                val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                val (calmMood, calmPose) = AnyaBuddyBrain.timeBasedMood(hour)
+                _uiState.update {
+                    it.copy(
+                        buddySpeechBubble = "That was fun! Putting the sofa away~",
+                        specialPoseOverride = if (it.autoLiveMoodEnabled) calmPose else null,
+                        statusBanner = "Movie Couch Mode turned off.",
+                        emotionSnapshot = it.emotionSnapshot.copy(
+                            currentEmotion = if (it.autoLiveMoodEnabled) calmMood else AnyaEmotion.HAPPY,
+                            reason = "Finished watching",
+                        ),
+                    )
+                }
+                AnyaOverlayStateBus.requestFlightCommand(AnyaFlightCommand.EXIT_MOVIE_COUCH)
                 return true
             }
         }

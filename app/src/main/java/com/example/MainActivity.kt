@@ -56,7 +56,15 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Listen for hit-zone pokes, camera peek exit, travel arrival taps, and heavy phone shakes triggered on the floating overlay
+                // Track whether the in-app UI is alive so AnyaOverlayService can run full AI tasks headlessly if closed
+                DisposableEffect(Unit) {
+                    AnyaOverlayStateBus.setUiAttached(true)
+                    onDispose {
+                        AnyaOverlayStateBus.setUiAttached(false)
+                    }
+                }
+
+                // Listen for hit-zone pokes, camera peek exit, travel arrival taps, voice commands, and heavy phone shakes triggered on the floating overlay
                 LaunchedEffect(voiceViewModel, skydiveViewModel) {
                     AnyaOverlayStateBus.events.collect { event ->
                         when (event) {
@@ -70,6 +78,20 @@ class MainActivity : FragmentActivity() {
                                     "Yay! Thanks for patting me! Going to ${event.label} again!",
                                     com.example.voice_engine.AnyaEmotion.HAPPY,
                                 )
+                            is OverlayBuddyEvent.VoiceWakeParachute ->
+                                voiceViewModel.triggerParachuteDropIn(event.heardPhrase)
+                            is OverlayBuddyEvent.VoiceCommand -> {
+                                voiceViewModel.updateWakeTranscript(event.rawTranscript)
+                                voiceViewModel.handleVoiceCommand(event.commandText, fromOverlayService = true)
+                            }
+                            is OverlayBuddyEvent.VoiceApproval -> {
+                                voiceViewModel.updateWakeTranscript(event.rawTranscript)
+                                when (event.decision) {
+                                    com.example.agent_orchestrator.VoiceConfirmDecision.APPROVE -> skydiveViewModel.approvePendingStep()
+                                    com.example.agent_orchestrator.VoiceConfirmDecision.CANCEL -> skydiveViewModel.cancelPendingStep()
+                                    com.example.agent_orchestrator.VoiceConfirmDecision.NONE -> Unit
+                                }
+                            }
                         }
                     }
                 }

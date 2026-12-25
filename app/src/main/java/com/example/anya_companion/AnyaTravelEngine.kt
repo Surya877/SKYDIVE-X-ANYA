@@ -12,6 +12,7 @@ enum class AnyaTravelMode(val badge: String) {
     ROCKET_CRASH("CRASHED!"),
     PARACHUTE_DESCENT("PARACHUTE"),
     SLIDE_DESCENT("SLIDING"),
+    MOVIE_COUCH("MOVIE NIGHT"),
     TAPPING("TAP!"),
 }
 
@@ -20,6 +21,8 @@ enum class AnyaFlightCommand {
     PREPARE_FLIGHT,
     LAUNCH_COUNTDOWN,
     PARACHUTE_DROP_IN,
+    ENTER_MOVIE_COUCH,
+    EXIT_MOVIE_COUCH,
 }
 
 data class AnyaTravelPlan(
@@ -152,7 +155,11 @@ object AnyaTravelPlanner {
         val launchTriggers = listOf(
             Regex("\\b3\\s*2\\s*1\\b"),
             Regex("\\b3\\s*-\\s*2\\s*-\\s*1\\b"),
+            Regex("\\b321\\b"),
             Regex("\\bthree\\s+two\\s+one\\b"),
+            Regex("\\b1\\s*2\\s*3\\b"),
+            Regex("\\b123\\b"),
+            Regex("\\bone\\s+two\\s+three\\b"),
             Regex("\\bblast\\s*off\\b"),
             Regex("\\blift\\s*off\\b"),
             Regex("\\btake\\s*off\\b"),
@@ -183,6 +190,49 @@ object AnyaTravelPlanner {
         )
         if (readyTriggers.any { it in q }) {
             return AnyaFlightCommand.PREPARE_FLIGHT
+        }
+
+        val exitMovieTriggers = listOf(
+            "done watching",
+            "movie over",
+            "movie is over",
+            "stop watching",
+            "put away the sofa",
+            "put away sofa",
+            "get off the sofa",
+            "leave the sofa",
+            "no more movie",
+            "close movie mode",
+            "exit movie mode",
+        )
+        if (exitMovieTriggers.any { it in q }) {
+            return AnyaFlightCommand.EXIT_MOVIE_COUCH
+        }
+
+        val enterMovieTriggers = listOf(
+            "watch movie",
+            "watch a movie",
+            "movie time",
+            "movie night",
+            "watch reels",
+            "watch some reels",
+            "reel time",
+            "reels time",
+            "bring sofa",
+            "bring the sofa",
+            "bring a sofa",
+            "bring couch",
+            "bring popcorn",
+            "bring the popcorn",
+            "popcorn time",
+            "couch mode",
+            "sofa mode",
+            "netflix and chill",
+            "chill with me",
+            "watch with me",
+        )
+        if (enterMovieTriggers.any { it in q }) {
+            return AnyaFlightCommand.ENTER_MOVIE_COUCH
         }
         return AnyaFlightCommand.NONE
     }

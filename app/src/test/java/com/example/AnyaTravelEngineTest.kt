@@ -150,8 +150,48 @@ class AnyaTravelEngineTest {
             AnyaTravelPlanner.parseFlightCommand("three two one blast off"),
         )
         assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.LAUNCH_COUNTDOWN,
+            AnyaTravelPlanner.parseFlightCommand("1 2 3"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.LAUNCH_COUNTDOWN,
+            AnyaTravelPlanner.parseFlightCommand("321"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.LAUNCH_COUNTDOWN,
+            AnyaTravelPlanner.parseFlightCommand("123"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.LAUNCH_COUNTDOWN,
+            AnyaTravelPlanner.parseFlightCommand("one two three"),
+        )
+        assertEquals(
             com.example.anya_companion.AnyaFlightCommand.NONE,
             AnyaTravelPlanner.parseFlightCommand("what time is it"),
+        )
+    }
+
+    @Test
+    fun parseMovieCouchCommandsDetectsEnterAndExitPhrases() {
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.ENTER_MOVIE_COUCH,
+            AnyaTravelPlanner.parseFlightCommand("let's watch a movie"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.ENTER_MOVIE_COUCH,
+            AnyaTravelPlanner.parseFlightCommand("watch reels with me"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.ENTER_MOVIE_COUCH,
+            AnyaTravelPlanner.parseFlightCommand("bring sofa and popcorn"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.EXIT_MOVIE_COUCH,
+            AnyaTravelPlanner.parseFlightCommand("done watching"),
+        )
+        assertEquals(
+            com.example.anya_companion.AnyaFlightCommand.EXIT_MOVIE_COUCH,
+            AnyaTravelPlanner.parseFlightCommand("put away the sofa"),
         )
     }
 }

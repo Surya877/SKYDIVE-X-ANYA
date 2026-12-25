@@ -260,6 +260,83 @@ object AnyaBuddyBrain {
 }
 
 /**
+ * Eliminates rapid "Flash-like" animation flickering while dragging Anya by smoothing velocity
+ * with an exponential moving average (EMA), applying enter/exit hysteresis deadzones, and
+ * holding each pose/behavior for at least [minHoldMs] before allowing another flip.
+ */
+class DragBehaviorSmoother(
+    private val minHoldMs: Long = 380L,
+    private val emaAlpha: Float = 0.24f,
+    private val flyEnterSpeed: Float = 680f,
+    private val flyExitSpeed: Float = 320f,
+) {
+    private var smoothVx = 0f
+    private var smoothVy = 0f
+    private var currentBehavior: AnyaDragBehavior = AnyaDragBehavior.IDLE
+    private var lastChangeMs: Long = Long.MIN_VALUE / 2
+    private var initialized = false
+
+    val smoothedVelocityX: Float get() = smoothVx
+    val smoothedVelocityY: Float get() = smoothVy
+
+    fun reset() {
+        smoothVx = 0f
+        smoothVy = 0f
+        currentBehavior = AnyaDragBehavior.IDLE
+        lastChangeMs = Long.MIN_VALUE / 2
+        initialized = false
+    }
+
+    fun update(
+        rawVelocityX: Float,
+        rawVelocityY: Float,
+        nearTop: Boolean,
+        nearLeftEdge: Boolean,
+        nearRightEdge: Boolean,
+        nowMs: Long,
+    ): AnyaDragBehavior {
+        val clampedVx = rawVelocityX.coerceIn(-2600f, 2600f)
+        val clampedVy = rawVelocityY.coerceIn(-2600f, 2600f)
+        if (!initialized) {
+            smoothVx = clampedVx * 0.4f
+            smoothVy = clampedVy * 0.4f
+            initialized = true
+        } else {
+            smoothVx += (clampedVx - smoothVx) * emaAlpha
+            smoothVy += (clampedVy - smoothVy) * emaAlpha
+        }
+
+        val speedX = abs(smoothVx)
+        val desired = when {
+            nearLeftEdge && speedX < flyExitSpeed -> AnyaDragBehavior.CLINGING_LEFT
+            nearRightEdge && speedX < flyExitSpeed -> AnyaDragBehavior.CLINGING_RIGHT
+            currentBehavior == AnyaDragBehavior.FLYING_RIGHT && smoothVx > flyExitSpeed ->
+                AnyaDragBehavior.FLYING_RIGHT
+            currentBehavior == AnyaDragBehavior.FLYING_LEFT && smoothVx < -flyExitSpeed ->
+                AnyaDragBehavior.FLYING_LEFT
+            // Prevent flipping directly left <-> right without a deliberate strong reversal
+            currentBehavior == AnyaDragBehavior.FLYING_RIGHT && smoothVx < -(flyEnterSpeed * 1.15f) ->
+                AnyaDragBehavior.FLYING_LEFT
+            currentBehavior == AnyaDragBehavior.FLYING_LEFT && smoothVx > (flyEnterSpeed * 1.15f) ->
+                AnyaDragBehavior.FLYING_RIGHT
+            speedX >= flyEnterSpeed ->
+                if (smoothVx >= 0f) AnyaDragBehavior.FLYING_RIGHT else AnyaDragBehavior.FLYING_LEFT
+            nearTop || speedX < flyExitSpeed -> AnyaDragBehavior.HANGING
+            currentBehavior == AnyaDragBehavior.IDLE -> AnyaDragBehavior.HANGING
+            else -> currentBehavior
+        }
+
+        val isInitialPick = currentBehavior == AnyaDragBehavior.IDLE
+        val elapsed = nowMs - lastChangeMs
+        if (desired != currentBehavior && (isInitialPick || elapsed >= minHoldMs)) {
+            currentBehavior = desired
+            lastChangeMs = nowMs
+        }
+        return currentBehavior
+    }
+}
+
+/**
  * Pure-Kotlin sliding-window accelerometer spike detector so normal walking/tilt
  * never triggers a false faint, while vigorous phone shaking reliably fires once
  * per cooldown window.

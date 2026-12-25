@@ -292,6 +292,7 @@ fun EnglishVoiceStudioScreen(
                         onResetCustomSprites = viewModel::resetCustomSprites,
                         onDismissBanner = viewModel::dismissBanner,
                         onTriggerParachuteDrop = viewModel::triggerParachuteDropIn,
+                        onVoiceCommand = { cmd -> viewModel.handleVoiceCommand(cmd, fromOverlayService = false) },
                         onWakeWordStateChange = viewModel::updateWakeWordState,
                         onWakeTranscript = viewModel::updateWakeTranscript,
                         onOwnerCheckResult = viewModel::handleOwnerCheckResult,

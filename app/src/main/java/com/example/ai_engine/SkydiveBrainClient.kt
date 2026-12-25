@@ -237,7 +237,8 @@ class SkydiveBrainClient {
             }
           ]
         }
-        Prefer OPEN_URL with target="com.android.chrome" and a full https:// URL for any browser/Chrome/Google/YouTube search request.
+        Prefer OPEN_URL with target="com.google.android.youtube" for YouTube searches (only use "com.android.chrome" for YouTube if the user explicitly says "in chrome" or "in browser").
+        Use OPEN_URL with target="com.android.chrome" for web/Google/browser searches.
         For "open YouTube, search X, click Nth video, check in Chrome if real", emit: OPEN_URL(YouTube search) -> WAIT_MS(2600) -> CLICK_VIDEO_INDEX(N) -> WAIT_MS(2400) -> READ_VIDEO_CONTENT -> FACT_CHECK_IN_CHROME.
         Keep plans concise (1-6 steps). If the user is just chatting, return a single SPEAK_ONLY step.
         Current foreground app: ${activePackage.ifBlank { "unknown" }}
@@ -274,15 +275,99 @@ class SkydiveBrainClient {
             return "https://www.google.com/search?q=$encoded"
         }
 
+        fun stripWakeWordPrefix(raw: String): String {
+            var cleaned = com.example.voice_engine.AnyaWakeWordMatcher.stripLeadingWakeWord(raw)
+            cleaned = cleaned.replace(Regex("^(?:please|can\\s+you|could\\s+you|would\\s+you)\\s+", RegexOption.IGNORE_CASE), "")
+            return cleaned.trim(' ', ',', '.', '!', '?')
+        }
+
         /**
-         * Pure-Kotlin instant planner for reliable direct app launches, Chrome/YouTube web searches,
-         * multi-step YouTube -> click Nth video -> fact-check in Chrome workflows, and basic navigation.
+         * Pure-Kotlin instant planner for reliable direct app launches, YouTube app searches,
+         * Chrome web searches, multi-step YouTube -> click Nth video -> fact-check in Chrome workflows,
+         * and basic navigation.
          */
         fun buildLocalFastPlan(rawGoal: String): SkydivePlan? {
-            val goal = rawGoal.trim()
+            val goal = stripWakeWordPrefix(rawGoal).ifBlank { rawGoal.trim() }
             if (goal.isEmpty()) return null
             val q = goal.lowercase(Locale.US).replace(Regex("\\s+"), " ")
-            // Never intercept destructive / risky keywords — let safety-gated flow handle them explicitly
+            // Never intercept destructive / risky keywords — except WhatsApp drafts, which ALWAYS pause for voice approval on Send!
+            val waDraft = parseWhatsAppDraftRequest(goal)
+            if (waDraft != null) {
+                val safeContact = waDraft.contactName
+                val safeMsg = waDraft.messageBody
+                return SkydivePlan(
+                    goal = goal,
+                    providerLabel = "ANYADIVE WhatsApp",
+                    spokenReply = "Opening WhatsApp to type \"$safeMsg\" for $safeContact. I'll ask you before sending!",
+                    emotion = AnyaEmotion.HAPPY,
+                    steps = listOf(
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.OPEN_APP,
+                            target = "com.whatsapp",
+                            description = "Open WhatsApp",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.WAIT_MS,
+                            value = "1200",
+                            description = "Wait for WhatsApp to open",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.TAP_TEXT,
+                            target = "Search",
+                            description = "Tap WhatsApp search bar",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.WAIT_MS,
+                            value = "450",
+                            description = "Wait for search box",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.INPUT_TEXT,
+                            target = "Search",
+                            value = safeContact,
+                            description = "Search contact \"$safeContact\"",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.WAIT_MS,
+                            value = "900",
+                            description = "Wait for contact results",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.TAP_TEXT,
+                            target = safeContact,
+                            description = "Open chat with $safeContact",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.WAIT_MS,
+                            value = "700",
+                            description = "Wait for chat screen",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.INPUT_TEXT,
+                            target = "Message",
+                            value = safeMsg,
+                            description = "Draft message to $safeContact",
+                        ),
+                        SkydiveActionStep(
+                            id = UUID.randomUUID().toString().take(8),
+                            type = SkydiveActionType.TAP_TEXT,
+                            target = "Send",
+                            value = safeMsg,
+                            description = "Send message \"$safeMsg\" to $safeContact",
+                        ),
+                    ),
+                )
+            }
+
             val riskyTerms = listOf("factory reset", "wipe", "uninstall", "delete", "pay ", "payment", "upi", "transfer", "send message")
             if (riskyTerms.any { it in q }) return null
 
@@ -292,7 +377,7 @@ class SkydiveBrainClient {
                 "fact check", "fact-check", "verify", "check about", "check if", "is it real",
             ).any { it in q }
             val videoIdx = parseOrdinalIndex(q)
-            val preferredBrowser = if (wantsChrome) CHROME_PKG else ""
+            val preferredBrowser = if (wantsChrome) CHROME_PKG else YOUTUBE_PKG
 
             // 0A) Fact-check the currently open video directly ("check this video in chrome if real or not")
             if (wantsFactCheck && videoIdx == null && !q.contains("search")) {
@@ -427,10 +512,39 @@ class SkydiveBrainClient {
                             type = SkydiveActionType.OPEN_URL,
                             target = preferredBrowser,
                             value = "https://www.youtube.com/results?search_query=$encoded",
-                            description = "Search \"$term\" on YouTube${if (wantsChrome) " in Chrome" else ""}",
+                            description = "Search \"$term\" on YouTube${if (wantsChrome) " in Chrome" else " app"}",
                         )
                     ),
                 )
+            }
+
+            // 1B) "open youtube and search (for) <query>" / "open youtube search <query>" / "youtube search <query>"
+            val openYtAndSearchRegex = Regex(
+                "(?:(?:open|launch|go\\s+to)\\s+youtube\\s+(?:and\\s+|then\\s+|to\\s+)?(?:search(?:\\s+for)?|find|look\\s+up|play)\\s+|youtube\\s+(?:and\\s+)?(?:search(?:\\s+for)?|for)\\s+)(.+)"
+            )
+            openYtAndSearchRegex.find(q)?.groupValues?.getOrNull(1)?.trim()?.let { rawTerm ->
+                val cleanedTerm = rawTerm
+                    .replace(Regex("\\s+(?:on|in)\\s+youtube$"), "")
+                    .replace(Regex("\\s+(?:in|on|using)\\s+(?:chrome|browser)$"), "")
+                    .trim()
+                if (cleanedTerm.isNotEmpty() && cleanedTerm != "for") {
+                    val encoded = URLEncoder.encode(cleanedTerm, "UTF-8")
+                    return SkydivePlan(
+                        goal = goal,
+                        providerLabel = "ANYADIVE Fast Intent",
+                        spokenReply = "Opening YouTube and searching for $cleanedTerm!",
+                        emotion = AnyaEmotion.EXCITED,
+                        steps = listOf(
+                            SkydiveActionStep(
+                                id = UUID.randomUUID().toString().take(8),
+                                type = SkydiveActionType.OPEN_URL,
+                                target = if (wantsChrome) CHROME_PKG else YOUTUBE_PKG,
+                                value = "https://www.youtube.com/results?search_query=$encoded",
+                                description = "Open ${if (wantsChrome) "Chrome" else "YouTube"} and search \"$cleanedTerm\"",
+                            )
+                        ),
+                    )
+                }
             }
 
             // 2) "open chrome and search youtube" / "open chrome and go to youtube" / "open youtube in chrome"
@@ -450,7 +564,7 @@ class SkydiveBrainClient {
                         SkydiveActionStep(
                             id = UUID.randomUUID().toString().take(8),
                             type = SkydiveActionType.OPEN_URL,
-                            target = CHROME_PKG,
+                            target = if (wantsChrome || afterYoutube.isNullOrBlank()) CHROME_PKG else YOUTUBE_PKG,
                             value = url,
                             description = if (!afterYoutube.isNullOrBlank()) "Open Chrome and search YouTube for \"$afterYoutube\"" else "Open YouTube in Chrome",
                         )
@@ -622,6 +736,61 @@ class SkydiveBrainClient {
                 },
                 latencyMs = latencyMs,
             )
+        }
+
+        data class WhatsAppDraftRequest(
+            val contactName: String,
+            val messageBody: String,
+        )
+
+        /**
+         * Extracts contact name and message text from natural WhatsApp voice commands:
+         * - "open whatsapp and send hi bro to rahul"
+         * - "open whatsapp and send a message to rahul saying hi bro"
+         * - "send message to rahul on whatsapp saying hi bro"
+         * - "whatsapp rahul saying good morning"
+         * - "message rahul hello on whatsapp"
+         */
+        fun parseWhatsAppDraftRequest(rawGoal: String): WhatsAppDraftRequest? {
+            val cleaned = stripWakeWordPrefix(rawGoal).ifBlank { rawGoal.trim() }
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (!cleaned.contains("whatsapp", ignoreCase = true)) return null
+
+            val patterns = listOf(
+                // "send (a) message to <contact> (on whatsapp) saying/that/message <body>"
+                Regex("(?i)send\\s+(?:a\\s+)?message\\s+to\\s+(.+?)\\s+(?:on|in|via)\\s+whatsapp\\s+(?:saying|that|:|message)?\\s*(.+)"),
+                // "(open whatsapp and) send (a) message to <contact> saying/that <body>"
+                Regex("(?i)(?:open\\s+whatsapp\\s+(?:and|then)\\s+)?send\\s+(?:a\\s+)?(?:text|message)\\s+to\\s+(.+?)\\s+(?:saying|that|:)\\s*(.+)"),
+                // "(open whatsapp and) send <body> to <contact> (on whatsapp)"
+                Regex("(?i)(?:open\\s+whatsapp\\s+(?:and|then)\\s+)?send\\s+(.+?)\\s+to\\s+(.+?)(?:\\s+(?:on|in|via)\\s+whatsapp)?$"),
+                // "message <contact> (on whatsapp) saying <body>"
+                Regex("(?i)(?:message|text|msg)\\s+(.+?)(?:\\s+(?:on|in|via)\\s+whatsapp)?\\s+(?:saying|that|:)\\s*(.+)"),
+                // "whatsapp <contact> saying <body>"
+                Regex("(?i)whatsapp\\s+(.+?)\\s+(?:saying|that|:)\\s*(.+)"),
+            )
+
+            for ((idx, regex) in patterns.withIndex()) {
+                val m = regex.find(cleaned) ?: continue
+                val (rawContact, rawMsg) = if (idx == 2) {
+                    m.groupValues[2] to m.groupValues[1]
+                } else {
+                    m.groupValues[1] to m.groupValues[2]
+                }
+                val contact = rawContact
+                    .replace(Regex("(?i)\\b(?:on|in|via)\\s+whatsapp\\b"), "")
+                    .trim(' ', ',', '.', ':', ';', '"', '\'')
+                val msg = rawMsg
+                    .replace(Regex("(?i)\\b(?:on|in|via)\\s+whatsapp$"), "")
+                    .trim(' ', ',', '.', ':', ';', '"', '\'')
+                if (contact.isNotBlank() && msg.isNotBlank() &&
+                    !msg.equals("a message", ignoreCase = true) &&
+                    !msg.equals("message", ignoreCase = true)
+                ) {
+                    return WhatsAppDraftRequest(contactName = contact, messageBody = msg)
+                }
+            }
+            return null
         }
     }
 }

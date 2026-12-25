@@ -39,6 +39,12 @@ sealed interface OverlayBuddyEvent {
     data object ExitCameraPeek : OverlayBuddyEvent
     data class TravelArrived(val commandId: Long, val targetX: Float, val targetY: Float, val label: String) : OverlayBuddyEvent
     data class TravelPatRetry(val mode: AnyaTravelMode, val label: String) : OverlayBuddyEvent
+    data class VoiceCommand(val commandText: String, val rawTranscript: String) : OverlayBuddyEvent
+    data class VoiceWakeParachute(val heardPhrase: String) : OverlayBuddyEvent
+    data class VoiceApproval(
+        val decision: com.example.agent_orchestrator.VoiceConfirmDecision,
+        val rawTranscript: String,
+    ) : OverlayBuddyEvent
 }
 
 data class OverlayTravelRequest(
@@ -55,7 +61,7 @@ data class OverlayTravelRequest(
 data class OverlayPreferences(
     val scale: Float = 1.0f,
     val opacity: Float = 0.96f,
-    val edgeSnapEnabled: Boolean = true,
+    val edgeSnapEnabled: Boolean = false,
     val preferredLaunchMode: OverlayDisplayMode = OverlayDisplayMode.FLOATING,
 )
 
@@ -73,9 +79,11 @@ data class OverlaySnapshot(
     val travelMode: AnyaTravelMode = AnyaTravelMode.IDLE,
     val pausedForPat: Boolean = false,
     val isEmergencyStopped: Boolean = false,
+    val isVoiceListening: Boolean = false,
+    val lastVoiceTranscript: String = "",
     val scale: Float = 1.0f,
     val opacity: Float = 0.96f,
-    val edgeSnapEnabled: Boolean = true,
+    val edgeSnapEnabled: Boolean = false,
     val quickMenuExpanded: Boolean = false,
     val lastError: String? = null,
 )
@@ -98,6 +106,22 @@ object AnyaOverlayStateBus {
     val flightCommands: SharedFlow<com.example.anya_companion.AnyaFlightCommand> = _flightCommands.asSharedFlow()
 
     private val travelSeq = java.util.concurrent.atomic.AtomicLong(1L)
+
+    @Volatile
+    var isUiAttached: Boolean = false
+        private set
+
+    @Volatile
+    var hasPendingVoiceApproval: Boolean = false
+        private set
+
+    fun setUiAttached(attached: Boolean) {
+        isUiAttached = attached
+    }
+
+    fun setPendingVoiceApproval(pending: Boolean) {
+        hasPendingVoiceApproval = pending
+    }
 
     fun emitBuddyEvent(event: OverlayBuddyEvent) {
         _events.tryEmit(event)
@@ -233,6 +257,14 @@ object AnyaOverlayStateBus {
                 edgeSnapEnabled = edgeSnapEnabled ?: it.edgeSnapEnabled,
             )
         }
+    }
+
+    fun setVoiceListening(listening: Boolean) {
+        _state.update { it.copy(isVoiceListening = listening) }
+    }
+
+    fun setLastVoiceTranscript(text: String) {
+        _state.update { it.copy(lastVoiceTranscript = text.take(120)) }
     }
 
     fun setError(message: String?) {
@@ -381,7 +413,7 @@ class OverlayPreferencesStore(private val context: Context) {
         OverlayPreferences(
             scale = (prefs[Keys.SCALE] ?: 1.0f).coerceIn(OverlayGeometryMath.MIN_SCALE, OverlayGeometryMath.MAX_SCALE),
             opacity = (prefs[Keys.OPACITY] ?: 0.96f).coerceIn(OverlayGeometryMath.MIN_OPACITY, 1.0f),
-            edgeSnapEnabled = prefs[Keys.EDGE_SNAP] ?: true,
+            edgeSnapEnabled = prefs[Keys.EDGE_SNAP] ?: false,
             preferredLaunchMode = mode,
         )
     }

@@ -352,3 +352,40 @@ class SmartSilenceFilter(
         lastSpokenAtMs = -10_000L
     }
 }
+
+/**
+ * Pure-Kotlin autonomous emotion detector that infers Anya's natural emotional reaction
+ * from what the user says, what action is being performed, or the time/event context.
+ */
+object AutonomousEmotionInference {
+    fun inferFromText(rawText: String, fallback: AnyaEmotion = AnyaEmotion.CURIOUS): Pair<AnyaEmotion, String> {
+        val q = rawText.trim().lowercase()
+        if (q.isEmpty()) return fallback to "Calm idle state"
+
+        return when {
+            listOf("wow", "awesome", "amazing", "yay", "blast off", "3 2 1", "rocket", "let's go", "lets go", "party", "cool").any { it in q } ->
+                AnyaEmotion.EXCITED to "Hyped by \"$rawText\""
+            listOf("thank", "love", "sweet", "cute", "good job", "great", "best", "happy", "smile", "nice").any { it in q } ->
+                AnyaEmotion.HAPPY to "Warm reaction to your words"
+            listOf("haha", "lol", "funny", "joke", "trick", "sneaky", "tickle", "play").any { it in q } ->
+                AnyaEmotion.PLAYFUL to "Playful vibe detected"
+            listOf("sorry", "sad", "hurt", "cry", "miss", "bad day", "tired of", "upset").any { it in q } ->
+                AnyaEmotion.SAD to "Empathetic response"
+            listOf("shy", "blush", "embarrass", "cute", "pretty", "hide", "blanket", "secret").any { it in q } ->
+                AnyaEmotion.SHY to "Feeling shy"
+            listOf("careful", "danger", "delete", "reset", "warning", "stop", "scared", "afraid", "dizzy").any { it in q } ->
+                AnyaEmotion.WORRIED to "Stay-safe alert mood"
+            listOf("sleep", "good night", "goodnight", "bed", "nap", "yawn", "night").any { it in q } ->
+                AnyaEmotion.SLEEPY to "Wind-down sleepy mood"
+            listOf("what?!", "whoa", "no way", "oh!", "surpris", "omg", "stranger", "unbelievable").any { it in q } ->
+                AnyaEmotion.SURPRISED to "Caught off guard!"
+            listOf("did it", "finished", "nailed", "win", "won", "smart", "genius", "proud", "passed").any { it in q } ->
+                AnyaEmotion.PROUD to "Proud of the result!"
+            listOf("huh", "weird", "confus", "don't understand", "dont understand", "lost").any { it in q } ->
+                AnyaEmotion.CONFUSED to "Thinking it through"
+            listOf("open", "search", "find", "check", "fact", "why", "how", "what", "who", "where", "youtube", "chrome").any { it in q } ->
+                AnyaEmotion.CURIOUS to "Curious about your task"
+            else -> fallback to "Listening naturally"
+        }
+    }
+}

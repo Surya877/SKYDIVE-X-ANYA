@@ -47,4 +47,18 @@ class AnyaWakeWordAndGuardTest {
             com.example.core.OwnerFingerprintGuard.strangerBubble("   "),
         )
     }
+
+    @Test
+    fun extractsTrailingCommandAndStripsWakeWordPrefix() {
+        assertEquals(
+            "open YouTube and search MrBeast",
+            AnyaWakeWordMatcher.extractCommandAfterWakeWord("Hey Anya open YouTube and search MrBeast"),
+        )
+        assertEquals("", AnyaWakeWordMatcher.extractCommandAfterWakeWord("Anya"))
+        assertEquals("", AnyaWakeWordMatcher.extractCommandAfterWakeWord("Hey Anya!"))
+        assertEquals(
+            "3 2 1 blast off",
+            AnyaWakeWordMatcher.stripLeadingWakeWord("Ok Anya, 3 2 1 blast off!"),
+        )
+    }
 }

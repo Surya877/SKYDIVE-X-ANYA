@@ -113,4 +113,18 @@ class AnyaOverlayGeometryTest {
         // Slightly tucked under cutout bottom (96 - 34 = 62)
         assertEquals(62, y)
     }
+
+    @Test
+    fun defaultPreferencesDisableEdgeSnapForFreePlacement() {
+        assertFalse(com.example.overlay_engine.OverlayPreferences().edgeSnapEnabled)
+        assertFalse(com.example.overlay_engine.OverlaySnapshot().edgeSnapEnabled)
+    }
+
+    @Test
+    fun uiAttachedFlagTogglesCleanlyForHeadlessFallback() {
+        AnyaOverlayStateBus.setUiAttached(true)
+        assertTrue(AnyaOverlayStateBus.isUiAttached)
+        AnyaOverlayStateBus.setUiAttached(false)
+        assertFalse(AnyaOverlayStateBus.isUiAttached)
+    }
 }

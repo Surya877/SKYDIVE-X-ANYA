@@ -142,6 +142,25 @@ class SkydiveSafetyGateTest {
     }
 
     @Test
+    fun youtubeSearchRoutesToYoutubeAppNotChromeAndStripsWakeWord() {
+        val directYt = SkydiveBrainClient.buildLocalFastPlan("open youtube and search mrbeast")
+        assertTrue(directYt != null)
+        assertEquals(SkydiveActionType.OPEN_URL, directYt!!.steps.first().type)
+        assertEquals("com.google.android.youtube", directYt.steps.first().target)
+        assertEquals("https://www.youtube.com/results?search_query=mrbeast", directYt.steps.first().value)
+
+        val wakeYt = SkydiveBrainClient.buildLocalFastPlan("hey anya open youtube and search for mrbeast")
+        assertTrue(wakeYt != null)
+        assertEquals("com.google.android.youtube", wakeYt!!.steps.first().target)
+        assertEquals("https://www.youtube.com/results?search_query=mrbeast", wakeYt.steps.first().value)
+
+        val chromeWeb = SkydiveBrainClient.buildLocalFastPlan("open chrome and search cats")
+        assertTrue(chromeWeb != null)
+        assertEquals("com.android.chrome", chromeWeb!!.steps.first().target)
+        assertEquals("https://www.google.com/search?q=cats", chromeWeb.steps.first().value)
+    }
+
+    @Test
     fun multiStepYoutubeVideoFactCheckPlanAndOrdinalsWork() {
         assertEquals(1, SkydiveBrainClient.parseOrdinalIndex("click the first video"))
         assertEquals(2, SkydiveBrainClient.parseOrdinalIndex("click the second video"))
@@ -179,5 +198,40 @@ class SkydiveSafetyGateTest {
             "Play video Alien Pyramid Discovery - 12K views - 2 days ago"
         )
         assertEquals("Alien Pyramid Discovery", cleaned)
+    }
+
+    @Test
+    fun whatsappDraftTypesFirstAndRequiresVoicePermissionToSend() {
+        val req1 = SkydiveBrainClient.parseWhatsAppDraftRequest("hey anya open whatsapp and send hi bro to rahul")
+        assertTrue(req1 != null)
+        assertEquals("rahul", req1!!.contactName)
+        assertEquals("hi bro", req1.messageBody)
+
+        val req2 = SkydiveBrainClient.parseWhatsAppDraftRequest("send message to Mom on whatsapp saying I reached home")
+        assertTrue(req2 != null)
+        assertEquals("Mom", req2!!.contactName)
+        assertEquals("I reached home", req2.messageBody)
+
+        val plan = SkydiveBrainClient.buildLocalFastPlan("open whatsapp and send good morning to Rahul")
+        assertTrue(plan != null)
+        val classified = SkydiveSafetyGate.classifyPlan(plan!!)
+        val draftStep = classified.steps.first { it.type == SkydiveActionType.INPUT_TEXT && it.target == "Message" }
+        val sendStep = classified.steps.last()
+        assertEquals(SkydiveRiskLevel.SAFE, draftStep.risk)
+        assertEquals("good morning", draftStep.value)
+        assertEquals(SkydiveActionType.TAP_TEXT, sendStep.type)
+        assertEquals("Send", sendStep.target)
+        assertEquals(SkydiveRiskLevel.CONFIRM_REQUIRED, sendStep.risk)
+    }
+
+    @Test
+    fun voiceConfirmationParsesApproveAndPrioritizesCancelOverSend() {
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.APPROVE, SkydiveSafetyGate.parseVoiceConfirmation("yes send it"))
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.APPROVE, SkydiveSafetyGate.parseVoiceConfirmation("go ahead"))
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.APPROVE, SkydiveSafetyGate.parseVoiceConfirmation("yeah sure"))
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.CANCEL, SkydiveSafetyGate.parseVoiceConfirmation("no don't send it"))
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.CANCEL, SkydiveSafetyGate.parseVoiceConfirmation("cancel"))
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.CANCEL, SkydiveSafetyGate.parseVoiceConfirmation("stop wait"))
+        assertEquals(com.example.agent_orchestrator.VoiceConfirmDecision.NONE, SkydiveSafetyGate.parseVoiceConfirmation("what time is it"))
     }
 }

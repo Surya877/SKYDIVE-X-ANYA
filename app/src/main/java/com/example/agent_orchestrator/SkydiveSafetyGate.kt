@@ -3,6 +3,12 @@ package com.example.agent_orchestrator
 import java.net.URI
 import java.util.Locale
 
+enum class VoiceConfirmDecision {
+    NONE,
+    APPROVE,
+    CANCEL,
+}
+
 /**
  * Deterministic safety classifier guaranteeing SKYDIVE never silently performs
  * destructive, financial, credential, or irreversible actions without explicit user approval.
@@ -56,16 +62,29 @@ object SkydiveSafetyGate {
             )
         }
 
+        val isDraftOnly = step.type == SkydiveActionType.INPUT_TEXT &&
+            step.description.trim().lowercase(Locale.US).startsWith("draft message")
+
         val confirmMatch = confirmKeywords.firstOrNull { it in combined }
-        if (confirmMatch != null) {
+        if (confirmMatch != null && !isDraftOnly) {
             return step.copy(
                 risk = SkydiveRiskLevel.CONFIRM_REQUIRED,
                 riskReason = "Requires explicit confirmation (\"$confirmMatch\").",
             )
         }
 
-        // Submitting text always asks for confirmation when targeting non-search/message fields
-        if (step.type == SkydiveActionType.INPUT_TEXT &&
+        // Pressing Send buttons always requires explicit user approval
+        if (step.type == SkydiveActionType.TAP_TEXT &&
+            (step.target.trim().equals("send", ignoreCase = true) || combined.contains("send message"))
+        ) {
+            return step.copy(
+                risk = SkydiveRiskLevel.CONFIRM_REQUIRED,
+                riskReason = "Sending a message requires your permission.",
+            )
+        }
+
+        // Submitting text always asks for confirmation when targeting non-draft message fields
+        if (step.type == SkydiveActionType.INPUT_TEXT && !isDraftOnly &&
             (combined.contains("send") || combined.contains("message") || combined.contains("reply"))
         ) {
             return step.copy(
@@ -75,6 +94,26 @@ object SkydiveSafetyGate {
         }
 
         return step.copy(risk = SkydiveRiskLevel.SAFE, riskReason = "")
+    }
+
+    /**
+     * Parses spoken confirmation answers while a sensitive step (like WhatsApp Send) awaits approval.
+     * Checks cancel/negative phrases first so "no, don't send it" can never trigger APPROVE.
+     */
+    fun parseVoiceConfirmation(rawText: String): VoiceConfirmDecision {
+        val q = rawText.trim().lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9'\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (q.isEmpty()) return VoiceConfirmDecision.NONE
+
+        val cancelRegex = Regex("\\b(no|nope|nah|cancel|stop|abort|skip|never\\s*mind|dont\\s+send|don't\\s+send|do\\s+not\\s+send|not\\s+now|wait)\\b")
+        if (cancelRegex.containsMatchIn(q)) return VoiceConfirmDecision.CANCEL
+
+        val approveRegex = Regex("\\b(yes|yeah|yep|yup|sure|confirm|approve|proceed|go\\s+ahead|do\\s+it|ok\\s+send|okay\\s+send|send\\s+it|send\\s+now|send\\s+message|please\\s+send|send)\\b")
+        if (approveRegex.containsMatchIn(q)) return VoiceConfirmDecision.APPROVE
+
+        return VoiceConfirmDecision.NONE
     }
 
     fun classifyPlan(plan: SkydivePlan): SkydivePlan =

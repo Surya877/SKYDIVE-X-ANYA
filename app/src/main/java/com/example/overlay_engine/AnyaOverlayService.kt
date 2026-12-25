@@ -42,15 +42,37 @@ import com.example.R
 import com.example.accessibility_engine.SkydiveAccessibilityService
 import com.example.animation_engine.LipSyncFrame
 import com.example.animation_engine.RealTimeLipSyncBus
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.LinearGradient
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import androidx.core.content.ContextCompat
+import android.speech.tts.TextToSpeech
+import com.example.ai_engine.HeadlessStepOutcome
+import com.example.ai_engine.SkydiveBackgroundExecutor
+import com.example.ai_engine.SkydiveBrainClient
+import com.example.agent_orchestrator.SkydiveActionStep
+import com.example.agent_orchestrator.SkydiveActionType
+import com.example.agent_orchestrator.SkydiveSafetyGate
+import com.example.agent_orchestrator.VoiceConfirmDecision
+import java.util.Locale
 import com.example.anya_companion.AnyaBuddyBrain
 import com.example.anya_companion.AnyaBuddyReaction
 import com.example.anya_companion.AnyaDragBehavior
+import com.example.anya_companion.AnyaFlightCommand
 import com.example.anya_companion.AnyaHitZone
 import com.example.anya_companion.AnyaPoseKey
 import com.example.anya_companion.AnyaShakeMonitor
 import com.example.anya_companion.AnyaTravelMode
 import com.example.anya_companion.AnyaTravelPlan
 import com.example.anya_companion.AnyaTravelPlanner
+import com.example.anya_companion.AnyaVisibilityCommand
+import com.example.anya_companion.DragBehaviorSmoother
+import com.example.voice_engine.AnyaEmotion
+import com.example.voice_engine.AnyaWakeWordController
+import com.example.voice_engine.AutonomousEmotionInference
+import com.example.voice_engine.VoiceWakeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -87,11 +109,20 @@ class AnyaOverlayService : Service() {
     private var statusBadge: TextView? = null
     private var speakingHalo: View? = null
     private var quickActionBar: LinearLayout? = null
+    private var micChipView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var wakeWordController: AnyaWakeWordController? = null
+    private var voiceListenActive: Boolean = false
 
     private var snapAnimator: ValueAnimator? = null
     private var velocityTracker: VelocityTracker? = null
     private var overlayReactionClearJob: Job? = null
+    private var backgroundAgentJob: Job? = null
+    private var pendingHeadlessConfirmStep: SkydiveActionStep? = null
+    private var pendingHeadlessRemainingSteps: List<SkydiveActionStep> = emptyList()
+    private var headlessTts: TextToSpeech? = null
+    private var headlessTtsReady: Boolean = false
+    private var pendingHeadlessSpeech: String? = null
     private var travelJob: Job? = null
     private var pausedTravelPlan: AnyaTravelPlan? = null
     private var renderedPoseKey: AnyaPoseKey? = null
@@ -104,6 +135,8 @@ class AnyaOverlayService : Service() {
     private var lastHitTimeMs: Long = 0L
     private var recentHitCount: Int = 0
     private var lastDragBehavior: AnyaDragBehavior = AnyaDragBehavior.IDLE
+    private val dragSmoother = DragBehaviorSmoother(minHoldMs = 380L, emaAlpha = 0.24f, flyEnterSpeed = 680f, flyExitSpeed = 320f)
+    private var smoothedTiltDeg: Float = 0f
 
     private var baseBubblePx: Int = 240
     private var edgeMarginPx: Int = 16
@@ -122,6 +155,29 @@ class AnyaOverlayService : Service() {
             handleOverlayHeavyShake()
             AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.HeavyShake)
         }
+        wakeWordController = AnyaWakeWordController(
+            context = applicationContext,
+            onWakeWordDetected = { heard ->
+                handleOverlayVoiceWake(heard)
+            },
+            onTranscriptUpdate = { text ->
+                AnyaOverlayStateBus.setLastVoiceTranscript(text)
+            },
+            onStateChange = { st ->
+                val active = st == VoiceWakeState.LISTENING || st == VoiceWakeState.TRIGGERED
+                if (st == VoiceWakeState.UNAVAILABLE || st == VoiceWakeState.OFF) {
+                    voiceListenActive = false
+                    AnyaOverlayStateBus.setVoiceListening(false)
+                    updateMicChipAppearance(false)
+                } else {
+                    AnyaOverlayStateBus.setVoiceListening(active)
+                    updateMicChipAppearance(active)
+                }
+            },
+            onVoiceCommandDetected = { cmd, raw ->
+                handleOverlayVoiceCommand(cmd, raw)
+            },
+        )
         createNotificationChannel()
     }
 
@@ -133,8 +189,24 @@ class AnyaOverlayService : Service() {
             }
             ACTION_EMERGENCY_STOP -> {
                 SkydiveAccessibilityService.triggerEmergencyStop()
+                backgroundAgentJob?.cancel()
+                backgroundAgentJob = null
+                pendingHeadlessConfirmStep = null
+                pendingHeadlessRemainingSteps = emptyList()
+                AnyaOverlayStateBus.setPendingVoiceApproval(false)
                 AnyaOverlayStateBus.setEmergencyStopped(true)
                 AnyaOverlayStateBus.setQuickMenuExpanded(false)
+                refreshNotification()
+                return START_STICKY
+            }
+            ACTION_TOGGLE_MIC -> {
+                toggleOverlayVoiceListening()
+                refreshNotification()
+                return START_STICKY
+            }
+            ACTION_SET_MIC -> {
+                val wantOn = intent.getBooleanExtra(EXTRA_MIC_ON, false)
+                setOverlayVoiceListening(wantOn)
                 refreshNotification()
                 return START_STICKY
             }
@@ -203,7 +275,26 @@ class AnyaOverlayService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep Anya's foreground overlay & voice agent alive even when the user swipes ANYADIVE from Recents
+        startForegroundSafely(includeMic = voiceListenActive)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        voiceListenActive = false
+        wakeWordController?.stop()
+        wakeWordController = null
+        backgroundAgentJob?.cancel()
+        backgroundAgentJob = null
+        pendingHeadlessConfirmStep = null
+        pendingHeadlessRemainingSteps = emptyList()
+        AnyaOverlayStateBus.setPendingVoiceApproval(false)
+        runCatching { headlessTts?.stop(); headlessTts?.shutdown() }
+        headlessTts = null
+        headlessTtsReady = false
+        pendingHeadlessSpeech = null
+        AnyaOverlayStateBus.setVoiceListening(false)
         shakeMonitor.stop()
         velocityTracker?.recycle()
         velocityTracker = null
@@ -221,15 +312,31 @@ class AnyaOverlayService : Service() {
         super.onDestroy()
     }
 
-    private fun startForegroundSafely() {
+    private fun startForegroundSafely(includeMic: Boolean = false) {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
+            val hasMicPerm = ContextCompat.checkSelfPermission(
                 this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-            )
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgsType = if (includeMic && hasMicPerm) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            runCatching {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            }.onFailure {
+                // Graceful fallback if OS restricts microphone FGS transition from background
+                runCatching {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                    )
+                }
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -378,6 +485,8 @@ class AnyaOverlayService : Service() {
                     dragging = false
                     isUserDragging = false
                     lastDragBehavior = AnyaDragBehavior.IDLE
+                    dragSmoother.reset()
+                    smoothedTiltDeg = 0f
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -406,14 +515,15 @@ class AnyaOverlayService : Service() {
                         velocityTracker?.computeCurrentVelocity(1000)
                         val vx = velocityTracker?.xVelocity ?: 0f
                         val vy = velocityTracker?.yVelocity ?: 0f
-                        val behavior = AnyaBuddyBrain.classifyDragBehavior(
-                            velocityX = vx,
-                            velocityY = vy,
+                        val behavior = dragSmoother.update(
+                            rawVelocityX = vx,
+                            rawVelocityY = vy,
                             nearTop = lp.y <= bounds.cameraBottomPx + dp(18f),
                             nearLeftEdge = lp.x <= -dp(4f),
                             nearRightEdge = lp.x + curBubblePx >= bounds.width + dp(4f),
+                            nowMs = SystemClock.elapsedRealtime(),
                         )
-                        applyDragPhysicsVisuals(behavior, vx)
+                        applyDragPhysicsVisuals(behavior, dragSmoother.smoothedVelocityX)
                         if (behavior != lastDragBehavior) {
                             lastDragBehavior = behavior
                             val bubble = when (behavior) {
@@ -437,6 +547,8 @@ class AnyaOverlayService : Service() {
                     dragging = false
                     isUserDragging = false
                     lastDragBehavior = AnyaDragBehavior.IDLE
+                    dragSmoother.reset()
+                    smoothedTiltDeg = 0f
                     AnyaOverlayStateBus.setDragBehavior(AnyaDragBehavior.IDLE)
                     resetDragTiltWithLandingBounce()
                     if (!wasDragging) {
@@ -542,36 +654,43 @@ class AnyaOverlayService : Service() {
         }
     }
 
-    private fun applyDragPhysicsVisuals(behavior: AnyaDragBehavior, velocityX: Float) {
+    private fun applyDragPhysicsVisuals(behavior: AnyaDragBehavior, smoothedVx: Float) {
         val img = spriteView ?: return
+        val targetTilt: Float
+        val targetScaleX: Float
+        val targetScaleY: Float
         when (behavior) {
             AnyaDragBehavior.FLYING_LEFT, AnyaDragBehavior.FLYING_RIGHT -> {
-                val targetTilt = (velocityX / 80f).coerceIn(-22f, 22f)
-                img.rotation = targetTilt
-                img.scaleX = if (behavior == AnyaDragBehavior.FLYING_LEFT) -1.04f else 1.04f
-                img.scaleY = 0.96f
+                targetTilt = (smoothedVx / 110f).coerceIn(-16f, 16f)
+                targetScaleX = if (behavior == AnyaDragBehavior.FLYING_LEFT) -1.03f else 1.03f
+                targetScaleY = 0.97f
             }
             AnyaDragBehavior.HANGING -> {
-                val sway = (sin(SystemClock.elapsedRealtime() / 160.0) * 11.0).toFloat()
-                img.rotation = sway
-                img.scaleY = 1.06f
-                img.scaleX = 0.94f
+                targetTilt = (sin(SystemClock.elapsedRealtime() / 240.0) * 7.5).toFloat()
+                targetScaleX = 0.96f
+                targetScaleY = 1.04f
             }
             AnyaDragBehavior.CLINGING_LEFT -> {
-                img.rotation = 8f
-                img.scaleX = -1f
-                img.scaleY = 1f
+                targetTilt = 8f
+                targetScaleX = -1f
+                targetScaleY = 1f
             }
             AnyaDragBehavior.CLINGING_RIGHT -> {
-                img.rotation = -8f
-                img.scaleX = 1f
-                img.scaleY = 1f
+                targetTilt = -8f
+                targetScaleX = 1f
+                targetScaleY = 1f
             }
             AnyaDragBehavior.IDLE -> {
-                img.rotation = 0f
-                img.scaleY = 1f
+                targetTilt = 0f
+                targetScaleX = 1f
+                targetScaleY = 1f
             }
         }
+        // Smoothly damp rotation/scale so there is zero frame-to-frame jitter
+        smoothedTiltDeg += (targetTilt - smoothedTiltDeg) * 0.22f
+        img.rotation = smoothedTiltDeg
+        img.scaleX = targetScaleX
+        img.scaleY = targetScaleY
     }
 
     private fun resetDragTiltWithLandingBounce() {
@@ -621,6 +740,12 @@ class AnyaOverlayService : Service() {
             setOnClickListener { onClick() }
         }
 
+        val micChip = chip(if (voiceListenActive) "Mic ON" else "Mic", Color.rgb(255, 134, 181)) {
+            toggleOverlayVoiceListening()
+            refreshNotification()
+        }
+        micChipView = micChip
+        bar.addView(micChip)
         bar.addView(chip("Peek", Color.rgb(125, 211, 252)) {
             AnyaOverlayStateBus.setMode(OverlayDisplayMode.PEEK_CAMERA)
         })
@@ -637,6 +762,328 @@ class AnyaOverlayService : Service() {
             stopSelf()
         })
         return bar
+    }
+
+    private fun updateMicChipAppearance(active: Boolean) {
+        micChipView?.apply {
+            text = if (active) "Mic ON" else "Mic"
+            setTextColor(if (active) Color.rgb(52, 211, 153) else Color.rgb(255, 134, 181))
+        }
+    }
+
+    private fun toggleOverlayVoiceListening() {
+        setOverlayVoiceListening(!voiceListenActive)
+    }
+
+    private fun setOverlayVoiceListening(wantOn: Boolean) {
+        if (!wantOn) {
+            voiceListenActive = false
+            wakeWordController?.stop()
+            AnyaOverlayStateBus.setVoiceListening(false)
+            updateMicChipAppearance(false)
+            startForegroundSafely(includeMic = false)
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            AnyaOverlayStateBus.updateCompanion(
+                emotion = AnyaEmotion.WORRIED,
+                pose = AnyaPoseKey.SURPRISED,
+                speechBubbleText = "Allow Mic permission in ANYADIVE first!",
+            )
+            openMainApp()
+            return
+        }
+        voiceListenActive = true
+        startForegroundSafely(includeMic = true)
+        AnyaOverlayStateBus.setVoiceListening(true)
+        updateMicChipAppearance(true)
+        AnyaOverlayStateBus.updateCompanion(
+            emotion = AnyaEmotion.CURIOUS,
+            pose = AnyaPoseKey.CURIOUS,
+            speechBubbleText = "Listening! Say \"Hey Anya...\" or \"3 2 1\"!",
+        )
+        wakeWordController?.start()
+    }
+
+    private fun handleOverlayVoiceWake(heard: String) {
+        AnyaOverlayStateBus.updateCompanion(
+            emotion = AnyaEmotion.EXCITED,
+            pose = AnyaPoseKey.EXCITED,
+            speechBubbleText = "You called! Parachute landing! 🪂",
+            isCrying = false,
+            isFainted = false,
+        )
+        parachuteDropIn()
+        AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceWakeParachute(heard))
+    }
+
+    private fun handleOverlayVoiceCommand(commandText: String, rawTranscript: String) {
+        val cleaned = commandText.trim()
+        if (cleaned.isEmpty()) return
+
+        // 0) Handle pending voice confirmation FIRST ("yes send it" / "no cancel")!
+        if (AnyaOverlayStateBus.hasPendingVoiceApproval || pendingHeadlessConfirmStep != null) {
+            val decision = SkydiveSafetyGate.parseVoiceConfirmation(cleaned)
+            if (decision != VoiceConfirmDecision.NONE) {
+                val pendingStep = pendingHeadlessConfirmStep
+                val pendingRest = pendingHeadlessRemainingSteps
+                if (pendingStep != null) {
+                    pendingHeadlessConfirmStep = null
+                    pendingHeadlessRemainingSteps = emptyList()
+                    AnyaOverlayStateBus.setPendingVoiceApproval(false)
+                    if (decision == VoiceConfirmDecision.APPROVE) {
+                        backgroundAgentJob?.cancel()
+                        backgroundAgentJob = serviceScope.launch {
+                            val outcome = SkydiveBackgroundExecutor.executeStepsHeadless(
+                                context = applicationContext,
+                                steps = listOf(pendingStep) + pendingRest,
+                                onStatusBubble = { bubble, mood ->
+                                    AnyaOverlayStateBus.updateCompanion(
+                                        emotion = mood,
+                                        pose = AnyaPoseKey.forEmotion(mood),
+                                        speechBubbleText = bubble,
+                                        isCrying = false,
+                                        isFainted = false,
+                                    )
+                                },
+                                onSpeak = { spoken, _ -> speakIfHeadless(spoken) },
+                                approveFirstStep = true,
+                            )
+                            handleHeadlessOutcome(outcome, sentMessage = pendingStep.target.equals("Send", ignoreCase = true))
+                        }
+                    } else {
+                        val msg = "Okay, cancelled — I didn't send it."
+                        AnyaOverlayStateBus.updateCompanion(
+                            emotion = AnyaEmotion.NEUTRAL,
+                            pose = AnyaPoseKey.NEUTRAL,
+                            speechBubbleText = msg,
+                        )
+                        speakIfHeadless(msg)
+                    }
+                    return
+                }
+                if (AnyaOverlayStateBus.isUiAttached) {
+                    AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceApproval(decision, rawTranscript))
+                    return
+                }
+            }
+        }
+
+        // 1) Visibility ("hide", "don't disturb", "come out") directly on overlay
+        val visCmd = AnyaBuddyBrain.parseVisibilityCommand(cleaned)
+        if (visCmd == AnyaVisibilityCommand.HIDE_CAMERA_PEEK) {
+            val reaction = AnyaBuddyBrain.reactToHideUnderBlanket()
+            applyOverlayReaction(reaction)
+            AnyaOverlayStateBus.setMode(OverlayDisplayMode.PEEK_CAMERA)
+            AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+            return
+        } else if (visCmd == AnyaVisibilityCommand.COME_OUT) {
+            val reaction = AnyaBuddyBrain.reactToComeOut()
+            applyOverlayReaction(reaction)
+            AnyaOverlayStateBus.setMode(OverlayDisplayMode.FLOATING)
+            AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+            return
+        }
+
+        // 2) Rocket launch / space suit commands ("get ready it's time to flight", "3 2 1", "blast off")
+        val flightCmd = AnyaTravelPlanner.parseFlightCommand(cleaned)
+        when (flightCmd) {
+            AnyaFlightCommand.PREPARE_FLIGHT -> {
+                enterRocketReadyLaunchpad()
+                AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+                return
+            }
+            AnyaFlightCommand.LAUNCH_COUNTDOWN -> {
+                blastOffFromLaunchpad()
+                AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+                return
+            }
+            AnyaFlightCommand.PARACHUTE_DROP_IN -> {
+                handleOverlayVoiceWake(cleaned)
+                return
+            }
+            AnyaFlightCommand.ENTER_MOVIE_COUCH -> {
+                enterMovieCouchMode()
+                AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+                return
+            }
+            AnyaFlightCommand.EXIT_MOVIE_COUCH -> {
+                exitMovieCouchMode()
+                AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+                return
+            }
+            AnyaFlightCommand.NONE -> Unit
+        }
+
+        // 3) Autonomous mood update based on what the user just asked
+        val (inferredMood, _) = AutonomousEmotionInference.inferFromText(cleaned, AnyaEmotion.CURIOUS)
+
+        // 4) Execute single-step fast intents (YouTube search, Chrome search, Open App, Nav) directly over ANY app!
+        val fastPlan = SkydiveBrainClient.buildLocalFastPlan(cleaned)
+        if (fastPlan != null && fastPlan.steps.size == 1) {
+            val step = fastPlan.steps.first()
+            var handledDirectly = false
+            when (step.type) {
+                SkydiveActionType.OPEN_URL -> {
+                    handledDirectly = SkydiveAccessibilityService.openUrlWithContext(
+                        applicationContext,
+                        step.value,
+                        preferredPackage = step.target,
+                    )
+                }
+                SkydiveActionType.OPEN_APP -> {
+                    handledDirectly = SkydiveAccessibilityService.launchAppWithContext(
+                        applicationContext,
+                        step.target,
+                    )
+                }
+                SkydiveActionType.PRESS_BACK -> {
+                    handledDirectly = SkydiveAccessibilityService.instance?.performBack() == true
+                }
+                SkydiveActionType.PRESS_HOME -> {
+                    handledDirectly = SkydiveAccessibilityService.instance?.performHome() == true
+                }
+                SkydiveActionType.SCROLL_DOWN -> {
+                    handledDirectly = SkydiveAccessibilityService.instance?.scroll(true) == true
+                }
+                SkydiveActionType.SCROLL_UP -> {
+                    handledDirectly = SkydiveAccessibilityService.instance?.scroll(false) == true
+                }
+                SkydiveActionType.OPEN_NOTIFICATIONS -> {
+                    handledDirectly = SkydiveAccessibilityService.instance?.performNotifications() == true
+                }
+                else -> Unit
+            }
+            if (handledDirectly) {
+                AnyaOverlayStateBus.updateCompanion(
+                    emotion = fastPlan.emotion,
+                    pose = AnyaPoseKey.forEmotion(fastPlan.emotion),
+                    speechBubbleText = fastPlan.spokenReply.take(80),
+                    isCrying = false,
+                    isFainted = false,
+                )
+                if (!AnyaOverlayStateBus.isUiAttached) {
+                    speakIfHeadless(fastPlan.spokenReply)
+                }
+                AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+                overlayReactionClearJob?.cancel()
+                overlayReactionClearJob = serviceScope.launch {
+                    delay(3600L)
+                    AnyaOverlayStateBus.updateCompanion(
+                        emotion = AnyaOverlayStateBus.state.value.emotion,
+                        pose = AnyaOverlayStateBus.state.value.pose,
+                        speechBubbleText = "",
+                    )
+                }
+                return
+            }
+        }
+
+        // 5) Multi-step or AI commands:
+        //    - If MainActivity is alive, forward to SkydiveAgentViewModel so logs/dialogs stay synced.
+        //    - If MainActivity is closed/swiped away, execute headlessly right inside AnyaOverlayService!
+        if (AnyaOverlayStateBus.isUiAttached) {
+            AnyaOverlayStateBus.updateCompanion(
+                emotion = inferredMood,
+                pose = AnyaPoseKey.forEmotion(inferredMood),
+                speechBubbleText = "On it: \"$cleaned\"",
+                isCrying = false,
+                isFainted = false,
+            )
+            AnyaOverlayStateBus.emitBuddyEvent(OverlayBuddyEvent.VoiceCommand(cleaned, rawTranscript))
+        } else {
+            backgroundAgentJob?.cancel()
+            backgroundAgentJob = serviceScope.launch {
+                val outcome = SkydiveBackgroundExecutor.planAndExecuteHeadless(
+                    context = applicationContext,
+                    goal = cleaned,
+                    onStatusBubble = { bubble, mood ->
+                        AnyaOverlayStateBus.updateCompanion(
+                            emotion = mood,
+                            pose = AnyaPoseKey.forEmotion(mood),
+                            speechBubbleText = bubble,
+                            isCrying = false,
+                            isFainted = false,
+                        )
+                    },
+                    onSpeak = { spoken, _ -> speakIfHeadless(spoken) },
+                )
+                handleHeadlessOutcome(outcome, sentMessage = false)
+            }
+        }
+    }
+
+    private suspend fun handleHeadlessOutcome(outcome: HeadlessStepOutcome, sentMessage: Boolean) {
+        when (outcome) {
+            is HeadlessStepOutcome.PausedForApproval -> {
+                pendingHeadlessConfirmStep = outcome.step
+                pendingHeadlessRemainingSteps = outcome.remainingSteps
+                AnyaOverlayStateBus.setPendingVoiceApproval(true)
+                // Keep the confirmation prompt bubble visible while waiting for the user's voice answer!
+            }
+            HeadlessStepOutcome.Completed -> {
+                if (sentMessage) {
+                    AnyaOverlayStateBus.updateCompanion(
+                        emotion = AnyaEmotion.HAPPY,
+                        pose = AnyaPoseKey.HAPPY,
+                        speechBubbleText = "Message sent!",
+                    )
+                    speakIfHeadless("Message sent!")
+                }
+                delay(4200L)
+                AnyaOverlayStateBus.updateCompanion(
+                    emotion = AnyaOverlayStateBus.state.value.emotion,
+                    pose = AnyaOverlayStateBus.state.value.pose,
+                    speechBubbleText = "",
+                )
+            }
+            is HeadlessStepOutcome.Failed,
+            is HeadlessStepOutcome.Stopped,
+            -> {
+                delay(4200L)
+                AnyaOverlayStateBus.updateCompanion(
+                    emotion = AnyaOverlayStateBus.state.value.emotion,
+                    pose = AnyaOverlayStateBus.state.value.pose,
+                    speechBubbleText = "",
+                )
+            }
+        }
+    }
+
+    private fun speakIfHeadless(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty() || AnyaOverlayStateBus.isUiAttached) return
+        val existing = headlessTts
+        if (existing != null) {
+            if (headlessTtsReady) {
+                runCatching { existing.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "anya_bg_${SystemClock.elapsedRealtime()}") }
+            } else {
+                pendingHeadlessSpeech = clean
+            }
+            return
+        }
+        pendingHeadlessSpeech = clean
+        headlessTts = runCatching {
+            TextToSpeech(applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    headlessTtsReady = true
+                    val queued = pendingHeadlessSpeech
+                    pendingHeadlessSpeech = null
+                    if (!queued.isNullOrBlank()) {
+                        runCatching {
+                            headlessTts?.language = Locale.US
+                            headlessTts?.setPitch(1.18f)
+                            headlessTts?.setSpeechRate(1.02f)
+                            headlessTts?.speak(queued, TextToSpeech.QUEUE_FLUSH, null, "anya_bg_${SystemClock.elapsedRealtime()}")
+                        }
+                    }
+                }
+            }
+        }.getOrNull()
     }
 
     private fun handleOverlayHeavyShake() {
@@ -1000,9 +1447,69 @@ class AnyaOverlayService : Service() {
                     com.example.anya_companion.AnyaFlightCommand.PREPARE_FLIGHT -> enterRocketReadyLaunchpad()
                     com.example.anya_companion.AnyaFlightCommand.LAUNCH_COUNTDOWN -> blastOffFromLaunchpad()
                     com.example.anya_companion.AnyaFlightCommand.PARACHUTE_DROP_IN -> parachuteDropIn()
+                    com.example.anya_companion.AnyaFlightCommand.ENTER_MOVIE_COUCH -> enterMovieCouchMode()
+                    com.example.anya_companion.AnyaFlightCommand.EXIT_MOVIE_COUCH -> exitMovieCouchMode()
                     com.example.anya_companion.AnyaFlightCommand.NONE -> Unit
                 }
             }
+        }
+    }
+
+    private fun enterMovieCouchMode() {
+        travelJob?.cancel()
+        pausedTravelPlan = null
+        snapAnimator?.cancel()
+        overlayReactionClearJob?.cancel()
+        if (currentMode != OverlayDisplayMode.FLOATING) {
+            AnyaOverlayStateBus.setMode(OverlayDisplayMode.FLOATING)
+        }
+        val msg = "Movie time! Brought my sofa & popcorn! 🍿"
+        AnyaOverlayStateBus.updateCompanion(
+            emotion = AnyaEmotion.HAPPY,
+            pose = AnyaPoseKey.HAPPY,
+            speechBubbleText = msg,
+            isCrying = false,
+            isFainted = false,
+        )
+        AnyaOverlayStateBus.setTravelState(
+            AnyaTravelMode.MOVIE_COUCH,
+            pausedForPat = false,
+            bubbleText = msg,
+        )
+        if (!AnyaOverlayStateBus.isUiAttached) {
+            speakIfHeadless("Yay! Movie time! I brought my cozy sofa and popcorn to watch with you!")
+        }
+        overlayReactionClearJob = serviceScope.launch {
+            delay(4000L)
+            if (AnyaOverlayStateBus.state.value.travelMode == AnyaTravelMode.MOVIE_COUCH) {
+                AnyaOverlayStateBus.updateCompanion(
+                    emotion = AnyaEmotion.HAPPY,
+                    pose = AnyaPoseKey.HAPPY,
+                    speechBubbleText = "",
+                )
+            }
+        }
+    }
+
+    private fun exitMovieCouchMode() {
+        overlayReactionClearJob?.cancel()
+        AnyaOverlayStateBus.setTravelState(AnyaTravelMode.IDLE, pausedForPat = false, bubbleText = "")
+        val msg = "Putting the sofa away — that was fun!"
+        AnyaOverlayStateBus.updateCompanion(
+            emotion = AnyaEmotion.HAPPY,
+            pose = AnyaPoseKey.HAPPY,
+            speechBubbleText = msg,
+        )
+        if (!AnyaOverlayStateBus.isUiAttached) {
+            speakIfHeadless("Putting the sofa away! That was so fun watching with you.")
+        }
+        overlayReactionClearJob = serviceScope.launch {
+            delay(2800L)
+            AnyaOverlayStateBus.updateCompanion(
+                emotion = AnyaOverlayStateBus.state.value.emotion,
+                pose = AnyaOverlayStateBus.state.value.pose,
+                speechBubbleText = "",
+            )
         }
     }
 
@@ -1355,9 +1862,13 @@ class AnyaOverlayService : Service() {
             )
             playOverlayHitAnimation(AnyaHitZone.HEAD, hardHit = false)
             if (plan.executeRealTapOnArrival) {
-                AnyaOverlayStateBus.emitBuddyEvent(
-                    OverlayBuddyEvent.TravelArrived(plan.id, plan.targetX, plan.targetY, plan.targetLabel)
-                )
+                if (AnyaOverlayStateBus.isUiAttached) {
+                    AnyaOverlayStateBus.emitBuddyEvent(
+                        OverlayBuddyEvent.TravelArrived(plan.id, plan.targetX, plan.targetY, plan.targetLabel)
+                    )
+                } else {
+                    SkydiveAccessibilityService.instance?.dispatchTapAt(plan.targetX, plan.targetY)
+                }
             }
             delay(520L)
             AnyaOverlayStateBus.setTravelState(AnyaTravelMode.IDLE, pausedForPat = false, bubbleText = "")
@@ -1470,13 +1981,18 @@ class AnyaOverlayService : Service() {
             targetY = camY
         } else {
             val peekArg = if (mode == OverlayDisplayMode.PEEK_LEFT || mode == OverlayDisplayMode.PEEK_RIGHT) mode else null
-            targetX = OverlayGeometryMath.computeSnappedX(
-                currentX = lp.x,
-                screenWidthPx = bounds.width,
-                bubbleWidthPx = targetSize,
-                edgeMarginPx = edgeMarginPx,
-                peekMode = peekArg,
-            ).first
+            targetX = if (peekArg != null || state.edgeSnapEnabled) {
+                OverlayGeometryMath.computeSnappedX(
+                    currentX = lp.x,
+                    screenWidthPx = bounds.width,
+                    bubbleWidthPx = targetSize,
+                    edgeMarginPx = edgeMarginPx,
+                    peekMode = peekArg,
+                ).first
+            } else {
+                // Keep Anya freely placed anywhere on screen (including dead-center!)
+                OverlayGeometryMath.clampX(lp.x, bounds.width, targetSize, edgeMarginPx)
+            }
             targetY = OverlayGeometryMath.clampY(lp.y, bounds.height, targetSize, bounds.topInset, bounds.bottomInset)
         }
 
@@ -1561,6 +2077,7 @@ class AnyaOverlayService : Service() {
         statusBadge = null
         speakingHalo = null
         quickActionBar = null
+        micChipView = null
         layoutParams = null
     }
 
@@ -1601,19 +2118,26 @@ class AnyaOverlayService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val floatPending = serviceActionPendingIntent(1, ACTION_SET_MODE, OverlayDisplayMode.FLOATING)
+        val micPending = serviceActionPendingIntent(4, ACTION_TOGGLE_MIC, null)
         val peekPending = serviceActionPendingIntent(2, ACTION_SET_MODE, OverlayDisplayMode.PEEK_CAMERA)
         val stopPending = serviceActionPendingIntent(3, ACTION_STOP, null)
+
+        val micLabel = if (voiceListenActive) "Mic OFF" else "Mic ON"
+        val statusText = if (voiceListenActive) {
+            "Listening for \"Hey Anya\" · Mode: ${currentMode.label}"
+        } else {
+            "Mode: ${currentMode.label} · ${getString(R.string.overlay_notification_text)}"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(getString(R.string.overlay_notification_title))
-            .setContentText("Mode: ${currentMode.label} · ${getString(R.string.overlay_notification_text)}")
+            .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openAppIntent)
-            .addAction(0, "Float", floatPending)
+            .addAction(0, micLabel, micPending)
             .addAction(0, "Peek", peekPending)
             .addAction(0, "Stop", stopPending)
             .build()
@@ -1701,12 +2225,23 @@ class AnyaOverlayService : Service() {
         private var isBlanketPeek = false
         private var travelMode: AnyaTravelMode = AnyaTravelMode.IDLE
 
-        private val tearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(230, 56, 189, 248)
+        private var cachedW = 0f
+        private var cachedH = 0f
+
+        private val reusablePath = android.graphics.Path()
+        private val reusableRect = android.graphics.RectF()
+
+        private val tearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val tearHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(190, 224, 242, 254)
             style = Paint.Style.FILL
         }
         private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(245, 251, 191, 36)
+            style = Paint.Style.FILL
+        }
+        private val goldGlintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(240, 253, 224, 71)
             style = Paint.Style.FILL
         }
         private val blanketFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1720,39 +2255,32 @@ class AnyaOverlayService : Service() {
             strokeCap = Paint.Cap.ROUND
         }
         private val blanketTrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(220, 255, 134, 181)
+            color = Color.argb(225, 255, 134, 181)
             style = Paint.Style.STROKE
             strokeWidth = 4f
             strokeCap = Paint.Cap.ROUND
         }
         private val rockPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(255, 100, 116, 139)
+            color = Color.rgb(100, 116, 139)
+            style = Paint.Style.FILL
+        }
+        private val rockHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(120, 203, 213, 225)
             style = Paint.Style.FILL
         }
         private val rockStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(255, 51, 65, 85)
+            color = Color.rgb(51, 65, 85)
             style = Paint.Style.STROKE
             strokeWidth = 3f
         }
-        private val helmetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(55, 186, 230, 253)
-            style = Paint.Style.FILL
-        }
-        private val helmetRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(225, 224, 242, 254)
-            style = Paint.Style.STROKE
-            strokeWidth = 5f
-        }
-        private val rocketBodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(245, 241, 245, 249)
+        private val podPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(30, 41, 59) }
+        private val ledPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val chuteCyanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(238, 56, 189, 248)
             style = Paint.Style.FILL
         }
         private val rocketAccentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(245, 255, 134, 181)
-            style = Paint.Style.FILL
-        }
-        private val flamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(240, 251, 146, 60)
+            color = Color.argb(245, 255, 102, 178)
             style = Paint.Style.FILL
         }
         private val smokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1760,18 +2288,9 @@ class AnyaOverlayService : Service() {
             style = Paint.Style.FILL
         }
         private val cordPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(215, 248, 250, 252)
+            color = Color.argb(225, 248, 250, 252)
             style = Paint.Style.STROKE
-            strokeWidth = 2.5f
-        }
-        private val chuteCyanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(235, 56, 189, 248)
-            style = Paint.Style.FILL
-        }
-        private val slidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(230, 56, 189, 248)
-            style = Paint.Style.STROKE
-            strokeWidth = 10f
+            strokeWidth = 2.6f
             strokeCap = Paint.Cap.ROUND
         }
         private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1779,8 +2298,177 @@ class AnyaOverlayService : Service() {
             style = Paint.Style.STROKE
             strokeWidth = 5f
         }
-        private val blanketPath = android.graphics.Path()
-        private val chuteRect = android.graphics.RectF()
+
+        // Cached gradient paints (rebuilt only on size change -> zero GC jank at 60fps!)
+        private val slideFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val railGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(115, 56, 189, 248)
+        }
+        private val railCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(245, 224, 242, 254)
+        }
+        private val bottomRailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(240, 255, 102, 178)
+        }
+        private val chevronPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val packPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val glassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val rimGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(120, 56, 189, 248)
+        }
+        private val rimCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(245, 241, 245, 249)
+        }
+        private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(200, 255, 255, 255)
+        }
+        private val collarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val finPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val hullPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val stripePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(235, 56, 189, 248)
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val outerFlamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(215, 56, 189, 248) }
+        private val midFlamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(245, 255, 115, 0) }
+        private val coreFlamePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 254, 249, 195) }
+        private val padPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 30, 41, 59) }
+        private val sofaBackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val sofaSeatPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val sofaTrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            color = Color.argb(180, 255, 134, 181)
+        }
+        private val bucketWhitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(248, 250, 252) }
+        private val bucketRedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(239, 68, 68) }
+        private val popcornPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(254, 240, 138) }
+        private val popcornButterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(250, 204, 21) }
+        private val cinemaGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val chuteSheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+        private fun ensureShaders(w: Float, h: Float) {
+            if (w == cachedW && h == cachedH) return
+            cachedW = w
+            cachedH = h
+            val cx = w * 0.5f
+            val helmY = h * 0.34f
+            val helmR = w * 0.32f
+
+            slideFillPaint.shader = LinearGradient(
+                w * 0.02f, h * 0.48f, w * 0.98f, h * 0.98f,
+                intArrayOf(
+                    Color.argb(160, 56, 189, 248),
+                    Color.argb(135, 168, 85, 247),
+                    Color.argb(165, 255, 102, 178),
+                ),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            railGlowPaint.strokeWidth = w * 0.052f
+            railCorePaint.strokeWidth = w * 0.022f
+            bottomRailPaint.strokeWidth = w * 0.028f
+            chevronPaint.strokeWidth = w * 0.018f
+            rimGlowPaint.strokeWidth = w * 0.034f
+            rimCorePaint.strokeWidth = w * 0.015f
+            sheenPaint.strokeWidth = w * 0.028f
+            stripePaint.strokeWidth = w * 0.018f
+            sofaTrimPaint.strokeWidth = w * 0.014f
+
+            packPaint.shader = LinearGradient(
+                w * 0.14f, h * 0.44f, w * 0.86f, h * 0.72f,
+                intArrayOf(Color.rgb(51, 65, 85), Color.rgb(186, 198, 214), Color.rgb(51, 65, 85)),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            glassPaint.shader = RadialGradient(
+                cx - helmR * 0.32f, helmY - helmR * 0.35f, helmR * 1.35f,
+                intArrayOf(
+                    Color.argb(105, 224, 242, 254),
+                    Color.argb(42, 56, 189, 248),
+                    Color.argb(102, 255, 102, 178),
+                ),
+                floatArrayOf(0f, 0.56f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            collarPaint.shader = LinearGradient(
+                cx - w * 0.24f, h * 0.61f, cx + w * 0.24f, h * 0.61f,
+                intArrayOf(Color.rgb(71, 85, 105), Color.rgb(248, 250, 252), Color.rgb(56, 189, 248), Color.rgb(71, 85, 105)),
+                floatArrayOf(0f, 0.34f, 0.72f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            finPaint.shader = LinearGradient(
+                w * 0.10f, h * 0.66f, w * 0.32f, h * 0.88f,
+                intArrayOf(Color.rgb(255, 102, 178), Color.rgb(147, 51, 234)),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+            hullPaint.shader = LinearGradient(
+                cx - w * 0.26f, h * 0.64f, cx + w * 0.26f, h * 0.86f,
+                intArrayOf(Color.rgb(100, 116, 139), Color.rgb(248, 250, 252), Color.rgb(203, 213, 225), Color.rgb(51, 65, 85)),
+                floatArrayOf(0f, 0.32f, 0.66f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            sofaBackPaint.shader = LinearGradient(
+                w * 0.08f, h * 0.56f, w * 0.92f, h * 0.86f,
+                intArrayOf(Color.rgb(88, 28, 135), Color.rgb(190, 24, 93), Color.rgb(76, 29, 149)),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            sofaSeatPaint.shader = LinearGradient(
+                w * 0.06f, h * 0.74f, w * 0.94f, h * 0.95f,
+                intArrayOf(Color.rgb(126, 34, 206), Color.rgb(219, 39, 119), Color.rgb(107, 33, 168)),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            chuteSheenPaint.shader = LinearGradient(
+                w * 0.10f, h * 0.02f, w * 0.90f, h * 0.26f,
+                intArrayOf(Color.rgb(255, 102, 178), Color.rgb(168, 85, 247), Color.rgb(56, 189, 248)),
+                floatArrayOf(0f, 0.5f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+            tearPaint.color = Color.argb(235, 56, 189, 248)
+        }
+
+        private fun drawFourPointStar(canvas: Canvas, cx: Float, cy: Float, r: Float, paint: Paint) {
+            val inner = r * 0.32f
+            reusablePath.reset()
+            reusablePath.moveTo(cx, cy - r)
+            reusablePath.lineTo(cx + inner, cy - inner)
+            reusablePath.lineTo(cx + r, cy)
+            reusablePath.lineTo(cx + inner, cy + inner)
+            reusablePath.lineTo(cx, cy + r)
+            reusablePath.lineTo(cx - inner, cy + inner)
+            reusablePath.lineTo(cx - r, cy)
+            reusablePath.lineTo(cx - inner, cy - inner)
+            reusablePath.close()
+            canvas.drawPath(reusablePath, paint)
+        }
+
+        private fun drawTeardrop(canvas: Canvas, cx: Float, cy: Float, r: Float, paint: Paint) {
+            reusablePath.reset()
+            reusablePath.moveTo(cx, cy - r * 1.45f)
+            reusablePath.cubicTo(cx + r * 0.95f, cy - r * 0.2f, cx + r * 1.05f, cy + r * 0.9f, cx, cy + r)
+            reusablePath.cubicTo(cx - r * 1.05f, cy + r * 0.9f, cx - r * 0.95f, cy - r * 0.2f, cx, cy - r * 1.45f)
+            reusablePath.close()
+            canvas.drawPath(reusablePath, paint)
+            canvas.drawCircle(cx - r * 0.28f, cy + r * 0.1f, r * 0.22f, tearHighlightPaint)
+        }
 
         fun updateFx(
             crying: Boolean,
@@ -1805,152 +2493,381 @@ class AnyaOverlayService : Service() {
                 travelMode == AnyaTravelMode.ROCKET_READY ||
                 travelMode == AnyaTravelMode.ROCKET_ASCENT ||
                 travelMode == AnyaTravelMode.ROCKET_CRASH ||
+                travelMode == AnyaTravelMode.PARACHUTE_DESCENT ||
+                travelMode == AnyaTravelMode.MOVIE_COUCH ||
                 travelMode == AnyaTravelMode.TAPPING ||
                 travelMode == AnyaTravelMode.SLIDE_DESCENT
             if (!needsAnim && !isBlanketPeek && travelMode == AnyaTravelMode.IDLE) return
 
             val w = width.toFloat()
             val h = height.toFloat()
+            if (w <= 1f || h <= 1f) return
+            ensureShaders(w, h)
+
             val t = (SystemClock.elapsedRealtime() % 1800L) / 1800f
+            val cx = w * 0.5f
 
-            // Parachute canopy + suspension cords overhead
+            // 1) Scalloped multi-panel Parachute canopy + wind streaks
             if (travelMode == AnyaTravelMode.PARACHUTE_DESCENT) {
-                chuteRect.set(w * 0.08f, h * 0.02f, w * 0.92f, h * 0.44f)
-                canvas.drawArc(chuteRect, 180f, 180f, true, rocketAccentPaint)
-                chuteRect.set(w * 0.28f, h * 0.02f, w * 0.72f, h * 0.44f)
-                canvas.drawArc(chuteRect, 180f, 180f, true, chuteCyanPaint)
-                canvas.drawLine(w * 0.14f, h * 0.23f, w * 0.40f, h * 0.54f, cordPaint)
-                canvas.drawLine(w * 0.86f, h * 0.23f, w * 0.60f, h * 0.54f, cordPaint)
-                canvas.drawLine(w * 0.50f, h * 0.23f, w * 0.50f, h * 0.52f, cordPaint)
+                val sway = sin(t * Math.PI * 2.0).toFloat() * w * 0.03f
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.08f + sway, h * 0.24f)
+                reusablePath.cubicTo(w * 0.14f + sway, h * -0.02f, w * 0.86f + sway, h * -0.02f, w * 0.92f + sway, h * 0.24f)
+                // Scalloped underside
+                reusablePath.quadTo(w * 0.78f + sway, h * 0.18f, w * 0.64f + sway, h * 0.25f)
+                reusablePath.quadTo(w * 0.50f + sway, h * 0.18f, w * 0.36f + sway, h * 0.25f)
+                reusablePath.quadTo(w * 0.22f + sway, h * 0.18f, w * 0.08f + sway, h * 0.24f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, chuteSheenPaint)
+                canvas.drawPath(reusablePath, rimCorePaint)
+
+                // Suspension cords converging gently to Anya's harness
+                canvas.drawLine(w * 0.10f + sway, h * 0.24f, w * 0.38f, h * 0.54f, cordPaint)
+                canvas.drawLine(w * 0.36f + sway, h * 0.25f, w * 0.45f, h * 0.52f, cordPaint)
+                canvas.drawLine(w * 0.64f + sway, h * 0.25f, w * 0.55f, h * 0.52f, cordPaint)
+                canvas.drawLine(w * 0.90f + sway, h * 0.24f, w * 0.62f, h * 0.54f, cordPaint)
+
+                // Upward rushing wind lines
+                for (i in 0..2) {
+                    val wp = (t * 1.8f + i * 0.33f) % 1f
+                    val wx = w * (0.14f + i * 0.36f)
+                    val wy = h * (0.95f - wp * 0.85f)
+                    cordPaint.alpha = ((1f - wp) * 145).toInt().coerceIn(0, 145)
+                    canvas.drawLine(wx, wy, wx, wy - h * 0.09f, cordPaint)
+                }
+                cordPaint.alpha = 225
             }
 
-            // Glowing slanted slide rail beneath Anya
+            // 2) Movie / Reels Night: Cozy Velvet Sofa + Striped Popcorn Bucket + Popping Kernels!
+            if (travelMode == AnyaTravelMode.MOVIE_COUCH) {
+                val flicker = 0.20f + abs(sin(t * Math.PI * 6.0)).toFloat() * 0.18f
+                cinemaGlowPaint.color = Color.argb((flicker * 255).toInt().coerceIn(25, 115), 56, 189, 248)
+                canvas.drawOval(w * 0.02f, h * 0.72f, w * 0.98f, h * 1.00f, cinemaGlowPaint)
+
+                // Plush rounded sofa backrest
+                reusableRect.set(w * 0.06f, h * 0.58f, w * 0.94f, h * 0.86f)
+                canvas.drawRoundRect(reusableRect, w * 0.10f, w * 0.10f, sofaBackPaint)
+                // Tufted backrest stitching dots
+                goldGlintPaint.alpha = 180
+                canvas.drawCircle(w * 0.28f, h * 0.67f, w * 0.014f, goldGlintPaint)
+                canvas.drawCircle(w * 0.72f, h * 0.67f, w * 0.014f, goldGlintPaint)
+                goldGlintPaint.alpha = 240
+
+                // Seat base cushion + neon rose trim line
+                reusableRect.set(w * 0.05f, h * 0.74f, w * 0.95f, h * 0.92f)
+                canvas.drawRoundRect(reusableRect, w * 0.07f, w * 0.07f, sofaSeatPaint)
+                canvas.drawLine(w * 0.14f, h * 0.745f, w * 0.86f, h * 0.745f, sofaTrimPaint)
+
+                // Rounded armrests on left & right
+                reusableRect.set(w * 0.02f, h * 0.68f, w * 0.16f, h * 0.92f)
+                canvas.drawRoundRect(reusableRect, w * 0.055f, w * 0.055f, sofaBackPaint)
+                reusableRect.set(w * 0.84f, h * 0.68f, w * 0.98f, h * 0.92f)
+                canvas.drawRoundRect(reusableRect, w * 0.055f, w * 0.055f, sofaBackPaint)
+
+                // Wooden sofa legs
+                reusableRect.set(w * 0.10f, h * 0.91f, w * 0.16f, h * 0.96f)
+                canvas.drawRoundRect(reusableRect, w * 0.015f, w * 0.015f, podPaint)
+                reusableRect.set(w * 0.84f, h * 0.91f, w * 0.90f, h * 0.96f)
+                canvas.drawRoundRect(reusableRect, w * 0.015f, w * 0.015f, podPaint)
+
+                // Cute retro-striped Popcorn Bucket resting beside Anya (bottom right)
+                val bx = w * 0.76f
+                val by = h * 0.72f
+                reusablePath.reset()
+                reusablePath.moveTo(bx - w * 0.09f, by)
+                reusablePath.lineTo(bx + w * 0.09f, by)
+                reusablePath.lineTo(bx + w * 0.068f, by + h * 0.19f)
+                reusablePath.lineTo(bx - w * 0.068f, by + h * 0.19f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, bucketWhitePaint)
+                // Red cinema stripes
+                for (s in listOf(-0.045f, 0.0f, 0.045f)) {
+                    reusablePath.reset()
+                    reusablePath.moveTo(bx + w * (s - 0.015f), by)
+                    reusablePath.lineTo(bx + w * (s + 0.015f), by)
+                    reusablePath.lineTo(bx + w * (s * 0.76f + 0.012f), by + h * 0.19f)
+                    reusablePath.lineTo(bx + w * (s * 0.76f - 0.012f), by + h * 0.19f)
+                    reusablePath.close()
+                    canvas.drawPath(reusablePath, bucketRedPaint)
+                }
+                // Fluffy golden buttered popcorn mounds on top
+                canvas.drawCircle(bx - w * 0.05f, by - h * 0.01f, w * 0.036f, popcornPaint)
+                canvas.drawCircle(bx, by - h * 0.03f, w * 0.042f, popcornButterPaint)
+                canvas.drawCircle(bx + w * 0.05f, by - h * 0.008f, w * 0.034f, popcornPaint)
+                canvas.drawCircle(bx - w * 0.025f, by - h * 0.045f, w * 0.028f, popcornPaint)
+                canvas.drawCircle(bx + w * 0.03f, by - h * 0.042f, w * 0.028f, popcornButterPaint)
+
+                // Gently floating popping kernel spark!
+                val kp = (t * 1.4f) % 1f
+                popcornPaint.alpha = ((1f - kp) * 235).toInt().coerceIn(0, 235)
+                canvas.drawCircle(bx + sin(kp * Math.PI * 2.0).toFloat() * w * 0.035f, by - h * (0.06f + kp * 0.14f), w * 0.020f, popcornPaint)
+                popcornPaint.alpha = 255
+            }
+
+            // 3) High-detail cyber-neon curved slide chute with dual metallic rails & chevron energy pulses
             if (travelMode == AnyaTravelMode.SLIDE_DESCENT) {
-                canvas.drawLine(w * 0.04f, h * 0.56f, w * 0.96f, h * 0.96f, slidePaint)
-                canvas.drawLine(w * 0.04f, h * 0.61f, w * 0.96f, h * 1.0f, blanketTrimPaint)
-                val sparkleX = w * (0.12f + (t * 0.8f) % 0.8f)
-                val sparkleY = h * (0.58f + (t * 0.4f) % 0.4f)
-                canvas.drawCircle(sparkleX, sparkleY, w * 0.032f, starPaint)
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.02f, h * 0.52f)
+                reusablePath.cubicTo(w * 0.30f, h * 0.56f, w * 0.62f, h * 0.88f, w * 0.98f, h * 0.92f)
+                reusablePath.lineTo(w * 0.98f, h * 1.00f)
+                reusablePath.cubicTo(w * 0.58f, h * 0.98f, w * 0.24f, h * 0.66f, w * 0.02f, h * 0.62f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, slideFillPaint)
+
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.02f, h * 0.52f)
+                reusablePath.cubicTo(w * 0.30f, h * 0.56f, w * 0.62f, h * 0.88f, w * 0.98f, h * 0.92f)
+                canvas.drawPath(reusablePath, railGlowPaint)
+                canvas.drawPath(reusablePath, railCorePaint)
+
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.02f, h * 0.62f)
+                reusablePath.cubicTo(w * 0.24f, h * 0.66f, w * 0.58f, h * 0.98f, w * 0.98f, h * 1.00f)
+                canvas.drawPath(reusablePath, bottomRailPaint)
+
+                for (i in 0..3) {
+                    val p = (t * 1.6f + i * 0.25f) % 1f
+                    val u = 1f - p
+                    val sx = u * u * u * (w * 0.02f) + 3 * u * u * p * (w * 0.27f) + 3 * u * p * p * (w * 0.60f) + p * p * p * (w * 0.98f)
+                    val sy = u * u * u * (h * 0.57f) + 3 * u * u * p * (h * 0.61f) + 3 * u * p * p * (h * 0.93f) + p * p * p * (h * 0.96f)
+                    val alpha = ((1f - abs(p - 0.5f) * 2f) * 245).toInt().coerceIn(35, 245)
+                    chevronPaint.color = Color.argb(alpha, 255, 255, 255)
+                    reusablePath.reset()
+                    reusablePath.moveTo(sx - w * 0.034f, sy - h * 0.028f)
+                    reusablePath.lineTo(sx + w * 0.018f, sy)
+                    reusablePath.lineTo(sx - w * 0.030f, sy + h * 0.026f)
+                    canvas.drawPath(reusablePath, chevronPaint)
+                    if (i % 2 == 0) {
+                        starPaint.alpha = alpha
+                        drawFourPointStar(canvas, sx - w * 0.055f, sy - h * 0.048f, w * 0.028f, starPaint)
+                    }
+                }
+                starPaint.alpha = 245
             }
 
-            // Space helmet bubble + retro rocket booster (ready on launchpad OR blasting off!)
+            // 4) Cyber-anime Space Suit Helmet + Sleek Twin-Booster Spacecraft Rocket & Gantry Launchpad!
             if (travelMode == AnyaTravelMode.ROCKET_READY || travelMode == AnyaTravelMode.ROCKET_ASCENT) {
                 val isLaunching = travelMode == AnyaTravelMode.ROCKET_ASCENT
-                // Helmet dome over head
-                canvas.drawCircle(w * 0.5f, h * 0.36f, w * 0.34f, helmetPaint)
-                canvas.drawCircle(w * 0.5f, h * 0.36f, w * 0.34f, helmetRimPaint)
-                // Glossy curved visor shine
-                canvas.drawCircle(w * 0.36f, h * 0.24f, w * 0.055f, rocketBodyPaint)
+                val helmY = h * 0.34f
+                val helmR = w * 0.32f
 
-                // Cute rocket pod beneath feet
-                blanketPath.reset()
-                blanketPath.moveTo(w * 0.30f, h * 0.72f)
-                blanketPath.lineTo(w * 0.70f, h * 0.72f)
-                blanketPath.lineTo(w * 0.64f, h * 0.88f)
-                blanketPath.lineTo(w * 0.36f, h * 0.88f)
-                blanketPath.close()
-                canvas.drawPath(blanketPath, rocketBodyPaint)
-                canvas.drawCircle(w * 0.5f, h * 0.80f, w * 0.055f, rocketAccentPaint)
+                // Launchpad gantry tower & blinking hazard beacon behind Anya when waiting on pad
+                if (!isLaunching) {
+                    reusableRect.set(w * 0.06f, h * 0.50f, w * 0.11f, h * 0.90f)
+                    canvas.drawRoundRect(reusableRect, w * 0.01f, w * 0.01f, podPaint)
+                    canvas.drawLine(w * 0.085f, h * 0.52f, w * 0.24f, h * 0.66f, stripePaint)
+                    val blinkOn = (t * 4f).toInt() % 2 == 0
+                    ledPaint.color = if (blinkOn) Color.rgb(251, 191, 36) else Color.argb(90, 251, 191, 36)
+                    canvas.drawCircle(w * 0.085f, h * 0.49f, w * 0.022f, ledPaint)
+                }
+
+                // Oxygen backpack thruster wings behind shoulders
+                reusableRect.set(w * 0.13f, h * 0.48f, w * 0.25f, h * 0.68f)
+                canvas.drawRoundRect(reusableRect, w * 0.04f, w * 0.04f, packPaint)
+                reusableRect.set(w * 0.75f, h * 0.48f, w * 0.87f, h * 0.68f)
+                canvas.drawRoundRect(reusableRect, w * 0.04f, w * 0.04f, packPaint)
+
+                // Holographic glass helmet dome + dual glow rings + star glint
+                canvas.drawCircle(cx, helmY, helmR, glassPaint)
+                canvas.drawCircle(cx, helmY, helmR, rimGlowPaint)
+                canvas.drawCircle(cx, helmY, helmR, rimCorePaint)
+
+                reusableRect.set(cx - helmR * 0.78f, helmY - helmR * 0.78f, cx + helmR * 0.78f, helmY + helmR * 0.78f)
+                canvas.drawArc(reusableRect, 200f, 52f, false, sheenPaint)
+                drawFourPointStar(canvas, cx - helmR * 0.42f, helmY - helmR * 0.55f, w * 0.032f, goldGlintPaint)
+
+                // Side comms ear-pods + glowing antenna beacon
+                reusableRect.set(cx - helmR - w * 0.045f, helmY - w * 0.06f, cx - helmR + w * 0.025f, helmY + w * 0.09f)
+                canvas.drawRoundRect(reusableRect, w * 0.02f, w * 0.02f, podPaint)
+                reusableRect.set(cx + helmR - w * 0.025f, helmY - w * 0.06f, cx + helmR + w * 0.045f, helmY + w * 0.09f)
+                canvas.drawRoundRect(reusableRect, w * 0.02f, w * 0.02f, podPaint)
+                canvas.drawLine(cx + helmR + w * 0.01f, helmY - w * 0.06f, cx + helmR + w * 0.055f, helmY - w * 0.21f, rimCorePaint)
+                ledPaint.color = if (isLaunching) Color.rgb(52, 211, 153) else Color.rgb(251, 191, 36)
+                canvas.drawCircle(cx + helmR + w * 0.055f, helmY - w * 0.21f, w * 0.024f, ledPaint)
+
+                // Armored metallic collar ring with LEDs
+                reusableRect.set(cx - w * 0.24f, h * 0.58f, cx + w * 0.24f, h * 0.65f)
+                canvas.drawRoundRect(reusableRect, w * 0.04f, w * 0.04f, collarPaint)
+                canvas.drawCircle(cx - w * 0.13f, h * 0.615f, w * 0.014f, ledPaint)
+                canvas.drawCircle(cx + w * 0.13f, h * 0.615f, w * 0.014f, chuteCyanPaint)
+
+                // Swept aerodynamic delta fins
+                reusablePath.reset()
+                reusablePath.moveTo(cx - w * 0.22f, h * 0.67f)
+                reusablePath.lineTo(cx - w * 0.39f, h * 0.87f)
+                reusablePath.lineTo(cx - w * 0.22f, h * 0.84f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, finPaint)
+
+                reusablePath.reset()
+                reusablePath.moveTo(cx + w * 0.22f, h * 0.67f)
+                reusablePath.lineTo(cx + w * 0.39f, h * 0.87f)
+                reusablePath.lineTo(cx + w * 0.22f, h * 0.84f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, finPaint)
+
+                // Sleek pearl-titanium spacecraft hull with curved shoulders & reactor core
+                reusablePath.reset()
+                reusablePath.moveTo(cx - w * 0.24f, h * 0.63f)
+                reusablePath.lineTo(cx + w * 0.24f, h * 0.63f)
+                reusablePath.lineTo(cx + w * 0.20f, h * 0.85f)
+                reusablePath.lineTo(cx - w * 0.20f, h * 0.85f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, hullPaint)
+                canvas.drawLine(cx - w * 0.22f, h * 0.70f, cx + w * 0.22f, h * 0.70f, stripePaint)
+                canvas.drawCircle(cx, h * 0.775f, w * 0.056f, podPaint)
+                canvas.drawCircle(cx, h * 0.775f, w * 0.036f, if (isLaunching) chuteCyanPaint else rocketAccentPaint)
+                // Thruster bells (center + twin boosters)
+                reusableRect.set(cx - w * 0.13f, h * 0.84f, cx + w * 0.13f, h * 0.89f)
+                canvas.drawRoundRect(reusableRect, w * 0.02f, w * 0.02f, podPaint)
+                reusableRect.set(cx - w * 0.30f, h * 0.84f, cx - w * 0.20f, h * 0.88f)
+                canvas.drawRoundRect(reusableRect, w * 0.015f, w * 0.015f, podPaint)
+                reusableRect.set(cx + w * 0.20f, h * 0.84f, cx + w * 0.30f, h * 0.88f)
+                canvas.drawRoundRect(reusableRect, w * 0.015f, w * 0.015f, podPaint)
 
                 if (isLaunching) {
-                    // Full roaring flickering exhaust flame
-                    val flicker = 0.08f + abs(sin(t * Math.PI * 14.0)).toFloat() * 0.14f
-                    blanketPath.reset()
-                    blanketPath.moveTo(w * 0.40f, h * 0.88f)
-                    blanketPath.lineTo(w * 0.60f, h * 0.88f)
-                    blanketPath.lineTo(w * 0.50f, h * (0.90f + flicker))
-                    blanketPath.close()
-                    canvas.drawPath(blanketPath, flamePaint)
-                } else {
-                    // Gentle white steam puffs curling off the launch pad waiting for "3 2 1"!
-                    for (i in 0..2) {
-                        val p = (t + i * 0.33f) % 1f
-                        smokePaint.alpha = ((1f - p) * 165).toInt().coerceIn(0, 255)
-                        val sx = w * (0.34f + i * 0.16f) + (if (i == 0) -p else p) * w * 0.08f
-                        val sy = h * (0.90f - p * 0.08f)
-                        canvas.drawCircle(sx, sy, w * (0.045f + p * 0.04f), smokePaint)
+                    val pulse = 0.055f + abs(sin(t * Math.PI * 16.0)).toFloat() * 0.095f
+                    reusablePath.reset()
+                    reusablePath.moveTo(cx - w * 0.145f, h * 0.88f)
+                    reusablePath.lineTo(cx + w * 0.145f, h * 0.88f)
+                    reusablePath.lineTo(cx, h * (0.985f + pulse * 1.4f))
+                    reusablePath.close()
+                    canvas.drawPath(reusablePath, outerFlamePaint)
+
+                    reusablePath.reset()
+                    reusablePath.moveTo(cx - w * 0.10f, h * 0.88f)
+                    reusablePath.lineTo(cx + w * 0.10f, h * 0.88f)
+                    reusablePath.lineTo(cx, h * (0.955f + pulse))
+                    reusablePath.close()
+                    canvas.drawPath(reusablePath, midFlamePaint)
+
+                    reusablePath.reset()
+                    reusablePath.moveTo(cx - w * 0.055f, h * 0.88f)
+                    reusablePath.lineTo(cx + w * 0.055f, h * 0.88f)
+                    reusablePath.lineTo(cx, h * (0.935f + pulse * 0.5f))
+                    reusablePath.close()
+                    canvas.drawPath(reusablePath, coreFlamePaint)
+                    // Shock diamond inside exhaust plume!
+                    drawFourPointStar(canvas, cx, h * 0.925f, w * 0.028f, coreFlamePaint)
+
+                    for (side in listOf(-1f, 1f)) {
+                        val bx = cx + side * w * 0.25f
+                        reusablePath.reset()
+                        reusablePath.moveTo(bx - w * 0.036f, h * 0.88f)
+                        reusablePath.lineTo(bx + w * 0.036f, h * 0.88f)
+                        reusablePath.lineTo(bx, h * (0.945f + pulse * 0.65f))
+                        reusablePath.close()
+                        canvas.drawPath(reusablePath, midFlamePaint)
                     }
+                    for (i in 0..3) {
+                        val ep = (t * 2.2f + i * 0.25f) % 1f
+                        val ex = cx + ((if (i % 2 == 0) -1f else 1f) * w * (0.08f + i * 0.06f))
+                        val ey = h * (0.88f + ep * 0.12f)
+                        starPaint.alpha = ((1f - ep) * 235).toInt().coerceIn(0, 235)
+                        drawFourPointStar(canvas, ex, ey, w * 0.024f, starPaint)
+                    }
+                    starPaint.alpha = 245
+                } else {
+                    reusableRect.set(cx - w * 0.42f, h * 0.88f, cx + w * 0.42f, h * 0.935f)
+                    canvas.drawRoundRect(reusableRect, w * 0.025f, w * 0.025f, padPaint)
+                    canvas.drawLine(cx - w * 0.36f, h * 0.885f, cx + w * 0.36f, h * 0.885f, stripePaint)
+                    for (i in 0..3) {
+                        val p = (t + i * 0.25f) % 1f
+                        smokePaint.alpha = ((1f - p) * 165).toInt().coerceIn(0, 165)
+                        val side = if (i % 2 == 0) -1f else 1f
+                        canvas.drawCircle(cx + side * w * (0.14f + p * 0.22f), h * (0.91f - p * 0.08f), w * (0.040f + p * 0.042f), smokePaint)
+                    }
+                    smokePaint.alpha = 210
                 }
             }
 
-            // Comedic rocket crash smoke puffs
+            // 5) Comedic rocket crash smoke puffs
             if (travelMode == AnyaTravelMode.ROCKET_CRASH) {
                 for (i in 0..3) {
                     val p = (t + i * 0.25f) % 1f
-                    smokePaint.alpha = ((1f - p) * 200).toInt().coerceIn(0, 255)
-                    val sx = w * (0.28f + i * 0.15f)
-                    val sy = h * (0.76f - p * 0.28f)
-                    canvas.drawCircle(sx, sy, w * (0.06f + p * 0.07f), smokePaint)
+                    smokePaint.alpha = ((1f - p) * 205).toInt().coerceIn(0, 205)
+                    canvas.drawCircle(w * (0.28f + i * 0.15f), h * (0.76f - p * 0.28f), w * (0.06f + p * 0.07f), smokePaint)
                 }
+                smokePaint.alpha = 210
             }
 
-            // Jagged grey rock pebble beside Anya when she trips & cries!
+            // 6) Faceted tripping rock beside Anya
             if (travelMode == AnyaTravelMode.ROCK_TRIP_CRYING) {
-                blanketPath.reset()
-                blanketPath.moveTo(w * 0.12f, h * 0.90f)
-                blanketPath.lineTo(w * 0.18f, h * 0.74f)
-                blanketPath.lineTo(w * 0.30f, h * 0.72f)
-                blanketPath.lineTo(w * 0.38f, h * 0.84f)
-                blanketPath.lineTo(w * 0.34f, h * 0.92f)
-                blanketPath.close()
-                canvas.drawPath(blanketPath, rockPaint)
-                canvas.drawPath(blanketPath, rockStrokePaint)
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.12f, h * 0.90f)
+                reusablePath.lineTo(w * 0.18f, h * 0.74f)
+                reusablePath.lineTo(w * 0.30f, h * 0.72f)
+                reusablePath.lineTo(w * 0.38f, h * 0.84f)
+                reusablePath.lineTo(w * 0.34f, h * 0.92f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, rockPaint)
+                canvas.drawPath(reusablePath, rockStrokePaint)
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.18f, h * 0.74f)
+                reusablePath.lineTo(w * 0.30f, h * 0.72f)
+                reusablePath.lineTo(w * 0.26f, h * 0.81f)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, rockHighlightPaint)
             }
 
-            // Expanding arrival tap ripple ring
+            // 7) Expanding arrival tap ripple ring
             if (travelMode == AnyaTravelMode.TAPPING) {
                 val p = (SystemClock.elapsedRealtime() % 520L) / 520f
-                ripplePaint.alpha = ((1f - p) * 235).toInt().coerceIn(0, 255)
-                canvas.drawCircle(w * 0.5f, h * 0.5f, w * (0.14f + p * 0.38f), ripplePaint)
+                ripplePaint.alpha = ((1f - p) * 235).toInt().coerceIn(0, 235)
+                canvas.drawCircle(cx, h * 0.5f, w * (0.14f + p * 0.38f), ripplePaint)
             }
 
-            // Cozy draped blanket pulled up across lower face/shoulders when peeking beside the camera
+            // 8) Cozy draped blanket for camera peek
             if (isBlanketPeek) {
-                blanketPath.reset()
-                blanketPath.moveTo(0f, h * 0.62f)
-                blanketPath.quadTo(w * 0.5f, h * 0.44f, w, h * 0.62f)
-                blanketPath.lineTo(w, h)
-                blanketPath.lineTo(0f, h)
-                blanketPath.close()
-                canvas.drawPath(blanketPath, blanketFillPaint)
+                reusablePath.reset()
+                reusablePath.moveTo(0f, h * 0.62f)
+                reusablePath.quadTo(cx, h * 0.44f, w, h * 0.62f)
+                reusablePath.lineTo(w, h)
+                reusablePath.lineTo(0f, h)
+                reusablePath.close()
+                canvas.drawPath(reusablePath, blanketFillPaint)
 
-                blanketPath.reset()
-                blanketPath.moveTo(0f, h * 0.62f)
-                blanketPath.quadTo(w * 0.5f, h * 0.44f, w, h * 0.62f)
-                canvas.drawPath(blanketPath, blanketFoldPaint)
+                reusablePath.reset()
+                reusablePath.moveTo(0f, h * 0.62f)
+                reusablePath.quadTo(cx, h * 0.44f, w, h * 0.62f)
+                canvas.drawPath(reusablePath, blanketFoldPaint)
 
-                blanketPath.reset()
-                blanketPath.moveTo(w * 0.08f, h * 0.67f)
-                blanketPath.quadTo(w * 0.5f, h * 0.52f, w * 0.92f, h * 0.67f)
-                canvas.drawPath(blanketPath, blanketTrimPaint)
+                reusablePath.reset()
+                reusablePath.moveTo(w * 0.08f, h * 0.67f)
+                reusablePath.quadTo(cx, h * 0.52f, w * 0.92f, h * 0.67f)
+                canvas.drawPath(reusablePath, blanketTrimPaint)
 
-                canvas.drawCircle(w * 0.24f, h * 0.78f, w * 0.028f, starPaint)
-                canvas.drawCircle(w * 0.76f, h * 0.78f, w * 0.028f, starPaint)
-                canvas.drawCircle(w * 0.5f, h * 0.85f, w * 0.024f, tearPaint)
+                starPaint.alpha = 245
+                drawFourPointStar(canvas, w * 0.24f, h * 0.78f, w * 0.036f, starPaint)
+                drawFourPointStar(canvas, w * 0.76f, h * 0.78f, w * 0.036f, starPaint)
+                drawFourPointStar(canvas, cx, h * 0.85f, w * 0.030f, chuteCyanPaint)
             }
 
+            // 9) Teardrop-shaped crying tears
             if (isCrying) {
                 for (i in 0..3) {
                     val phase = (t + i * 0.25f) % 1f
                     val leftSide = i % 2 == 0
-                    val x = w * (if (leftSide) 0.34f else 0.66f) + (if (leftSide) -phase else phase) * (w * 0.08f)
-                    val y = h * 0.42f + phase * (h * 0.36f)
-                    val r = (w * 0.045f) * (1f - phase * 0.35f)
-                    tearPaint.alpha = ((1f - phase) * 235).toInt().coerceIn(0, 255)
-                    canvas.drawCircle(x, y, r, tearPaint)
+                    val tx = w * (if (leftSide) 0.34f else 0.66f) + (if (leftSide) -phase else phase) * (w * 0.08f)
+                    val ty = h * 0.42f + phase * (h * 0.36f)
+                    val r = (w * 0.042f) * (1f - phase * 0.32f)
+                    tearPaint.alpha = ((1f - phase) * 240).toInt().coerceIn(0, 240)
+                    drawTeardrop(canvas, tx, ty, r, tearPaint)
                 }
+                tearPaint.alpha = 235
             }
 
+            // 10) Orbiting 4-point dizzy stars when shaken hard
             if (isFainted) {
-                val cx = w * 0.5f
                 val cy = h * 0.22f
                 val rx = w * 0.28f
                 val ry = h * 0.07f
+                starPaint.alpha = 245
                 for (i in 0..2) {
                     val angle = (t * Math.PI * 2.0) + (i * Math.PI * 2.0 / 3.0)
                     val sx = cx + (cos(angle) * rx).toFloat()
                     val sy = cy + (sin(angle) * ry).toFloat()
-                    canvas.drawCircle(sx, sy, w * 0.045f, starPaint)
+                    drawFourPointStar(canvas, sx, sy, w * 0.056f, starPaint)
                 }
             }
 
@@ -1966,7 +2883,10 @@ class AnyaOverlayService : Service() {
         const val ACTION_SET_MODE = "com.example.overlay.ACTION_SET_MODE"
         const val ACTION_STOP = "com.example.overlay.ACTION_STOP"
         const val ACTION_EMERGENCY_STOP = "com.example.overlay.ACTION_EMERGENCY_STOP"
+        const val ACTION_TOGGLE_MIC = "com.example.overlay.ACTION_TOGGLE_MIC"
+        const val ACTION_SET_MIC = "com.example.overlay.ACTION_SET_MIC"
         const val EXTRA_MODE = "extra_overlay_mode"
+        const val EXTRA_MIC_ON = "extra_mic_on"
 
         fun startOverlay(context: Context, mode: OverlayDisplayMode = OverlayDisplayMode.FLOATING) {
             if (!Settings.canDrawOverlays(context)) {
@@ -1980,6 +2900,16 @@ class AnyaOverlayService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
+                context.startService(intent)
+            }
+        }
+
+        fun setVoiceListening(context: Context, enabled: Boolean) {
+            val intent = Intent(context, AnyaOverlayService::class.java).apply {
+                action = ACTION_SET_MIC
+                putExtra(EXTRA_MIC_ON, enabled)
+            }
+            if (AnyaOverlayStateBus.state.value.isServiceRunning) {
                 context.startService(intent)
             }
         }

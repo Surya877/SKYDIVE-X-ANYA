@@ -36,8 +36,12 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +91,7 @@ fun EmotionsTab(
         progress = 1f,
     )
     val parsedMetadata = EmotionMetadataParser.parse(uiState.metadataTestInput, activeEmotion)
+    var showManualEmotionGrid by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -133,16 +138,18 @@ fun EmotionsTab(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                        StatusChip(label = "PHASE 2 · LIVE", accent = accent)
+                        StatusChip(label = if (uiState.autoLiveMoodEnabled) "AUTO · LIVE" else "LIVE", accent = accent)
                     }
 
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = if (snapshot.previousEmotion != activeEmotion) {
-                            "Smooth transition: ${snapshot.previousEmotion.label} → ${activeEmotion.label} (${(snapshot.intensity * 100).toInt()}%)"
-                        } else {
-                            "Intensity ${(snapshot.intensity * 100).toInt()}% · Ready for instant mood shifts"
-                        },
+                        text = "Why: ${snapshot.reason}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = accent,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "Anya shifts emotions automatically from your voice commands, tasks, touch, shake, and time of day (${(snapshot.intensity * 100).toInt()}% intensity).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -228,7 +235,7 @@ fun EmotionsTab(
             }
         }
 
-        // 12-Emotion Interactive Grid (2 columns)
+        // Manual Test Triggers (collapsed by default — emotions run autonomously!)
         item {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -238,61 +245,79 @@ fun EmotionsTab(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showManualEmotionGrid = !showManualEmotionGrid }
+                            .padding(vertical = 4.dp)
+                            .testTag("toggle_manual_emotion_grid"),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = ElectricBlueGlow, modifier = Modifier.size(18.dp))
-                        Text("12 Emotion States", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Tap any mood to transition smoothly and hear Anya's matching English line.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    AnyaEmotion.entries.chunked(2).forEach { pair ->
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            pair.forEach { emotion ->
-                                val selected = emotion == activeEmotion
-                                val tileAccent = accentForEmotion(emotion)
-                                Surface(
+                            Icon(Icons.Outlined.GraphicEq, contentDescription = null, tint = ElectricBlueGlow, modifier = Modifier.size(18.dp))
+                            Text("Manual Preview (Optional)", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                        }
+                        StatusChip(
+                            label = if (showManualEmotionGrid) "HIDE" else "SHOW 12",
+                            accent = ElectricBlueGlow,
+                        )
+                    }
+                    AnimatedVisibility(visible = showManualEmotionGrid) {
+                        Column {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Emotions trigger automatically during real use. Use these only to preview a specific voice tone.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            AnyaEmotion.entries.chunked(2).forEach { pair ->
+                                Row(
                                     modifier = Modifier
-                                        .weight(1f)
-                                        .height(62.dp)
-                                        .clickable { viewModel.previewEmotion(emotion) }
-                                        .testTag("emotion_tile_${emotion.name.lowercase()}"),
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = if (selected) tileAccent.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                    border = BorderStroke(
-                                        width = if (selected) 1.5.dp else 1.dp,
-                                        color = if (selected) tileAccent else MaterialTheme.colorScheme.outlineVariant,
-                                    ),
+                                        .fillMaxWidth()
+                                        .padding(bottom = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.Center,
-                                    ) {
-                                        Text(
-                                            text = emotion.label,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            color = if (selected) tileAccent else MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                        )
-                                        Text(
-                                            text = emotion.sampleLine,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                    pair.forEach { emotion ->
+                                        val selected = emotion == activeEmotion
+                                        val tileAccent = accentForEmotion(emotion)
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(62.dp)
+                                                .clickable { viewModel.previewEmotion(emotion) }
+                                                .testTag("emotion_tile_${emotion.name.lowercase()}"),
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = if (selected) tileAccent.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                            border = BorderStroke(
+                                                width = if (selected) 1.5.dp else 1.dp,
+                                                color = if (selected) tileAccent else MaterialTheme.colorScheme.outlineVariant,
+                                            ),
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalArrangement = Arrangement.Center,
+                                            ) {
+                                                Text(
+                                                    text = emotion.label,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = if (selected) tileAccent else MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                )
+                                                Text(
+                                                    text = emotion.sampleLine,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

@@ -27,23 +27,55 @@ object AnyaWakeWordMatcher {
         "\\b(?:anya|aniya|annya|on\\s+ya|hey\\s+anya|hi\\s+anya|ok\\s+anya|wake\\s+up\\s+anya)\\b",
         RegexOption.IGNORE_CASE,
     )
+    private val leadingWakeStripRegex = Regex(
+        "^\\s*(?:(?:hey|hi|ok|okay|yo|hello|wake\\s+up)\\s+)?(?:anya|aniya|annya|on\\s+ya)[,!.\\s]*",
+        RegexOption.IGNORE_CASE,
+    )
+    private val trailingWakeOnlyRegex = Regex(
+        "^\\s*(?:(?:hey|hi|ok|okay|please)\\s+)?(?:anya|aniya|annya|on\\s+ya)[,!.\\s]*$",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun containsWakeWord(transcript: String): Boolean {
         val cleaned = transcript.trim().lowercase(Locale.US)
         if (cleaned.isEmpty()) return false
         return wakeRegex.containsMatchIn(cleaned)
     }
+
+    /**
+     * Extracts the spoken command following a wake word, e.g.:
+     * "Hey Anya open YouTube and search MrBeast" -> "open YouTube and search MrBeast"
+     * "Anya" -> "" (wake-only, trigger parachute drop!)
+     */
+    fun extractCommandAfterWakeWord(transcript: String): String {
+        val trimmed = transcript.trim()
+        if (trimmed.isEmpty() || trailingWakeOnlyRegex.matches(trimmed)) return ""
+        val match = wakeRegex.find(trimmed) ?: return ""
+        val after = trimmed.substring(match.range.last + 1)
+            .trim(' ', ',', '.', '!', '?', ':', ';')
+        return if (after.isNotEmpty()) {
+            after
+        } else {
+            leadingWakeStripRegex.replaceFirst(trimmed, "").trim(' ', ',', '.', '!', '?', ':', ';')
+        }
+    }
+
+    fun stripLeadingWakeWord(transcript: String): String =
+        leadingWakeStripRegex.replaceFirst(transcript.trim(), "")
+            .trim(' ', ',', '.', '!', '?', ':', ';')
 }
 
 /**
- * Real foreground Android SpeechRecognizer listener that watches for "Anya"
- * while the user explicitly enables Listen mode (Play-policy compliant, zero hidden mic access).
+ * Real foreground Android SpeechRecognizer listener that watches for "Anya" AND spoken commands
+ * (e.g. "Hey Anya open YouTube and search MrBeast", "3 2 1", "get ready it's time to flight",
+ * "hide", "come out") while the user explicitly enables Listen mode (Play-policy compliant).
  */
 class AnyaWakeWordController(
     context: Context,
     private val onWakeWordDetected: (heardPhrase: String) -> Unit,
     private val onTranscriptUpdate: (text: String) -> Unit,
     private val onStateChange: (VoiceWakeState) -> Unit,
+    private val onVoiceCommandDetected: ((commandText: String, rawTranscript: String) -> Unit)? = null,
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -111,18 +143,67 @@ class AnyaWakeWordController(
         }, delayMs)
     }
 
-    private fun handleCandidates(candidates: List<String>?) {
+    private var lastCommandMs = 0L
+    private var lastCommandNorm = ""
+
+    private fun handleCandidates(candidates: List<String>?, isFinal: Boolean) {
         val text = candidates?.firstOrNull().orEmpty().trim()
         if (text.isNotEmpty()) {
             onTranscriptUpdate(text)
         }
-        val matched = candidates?.firstOrNull { AnyaWakeWordMatcher.containsWakeWord(it) }
-        if (matched != null) {
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastTriggerMs > 3200L) {
+        val now = SystemClock.elapsedRealtime()
+
+        // 1) Wake-word phrase detected (e.g. "Anya" OR "Hey Anya open YouTube and search MrBeast")
+        val wakeMatched = candidates?.firstOrNull { AnyaWakeWordMatcher.containsWakeWord(it) }
+        if (wakeMatched != null) {
+            val extractedCmd = AnyaWakeWordMatcher.extractCommandAfterWakeWord(wakeMatched)
+            if (extractedCmd.isNotEmpty()) {
+                // Only fire full commands on final results so we don't cut off the user mid-sentence
+                if (isFinal) {
+                    val norm = extractedCmd.lowercase(Locale.US)
+                    if (norm != lastCommandNorm || now - lastCommandMs > 2200L) {
+                        lastCommandMs = now
+                        lastCommandNorm = norm
+                        lastTriggerMs = now
+                        onStateChange(VoiceWakeState.TRIGGERED)
+                        if (onVoiceCommandDetected != null) {
+                            onVoiceCommandDetected.invoke(extractedCmd, wakeMatched)
+                        } else {
+                            onWakeWordDetected(wakeMatched)
+                        }
+                    }
+                }
+                return
+            }
+            // Bare "Anya!" call -> fast parachute drop even on partial result
+            if (now - lastTriggerMs > 3000L) {
                 lastTriggerMs = now
                 onStateChange(VoiceWakeState.TRIGGERED)
-                onWakeWordDetected(matched)
+                onWakeWordDetected(wakeMatched)
+            }
+            return
+        }
+
+        // 2) Direct hands-free triggers while Mic Listen is active:
+        //    - Flight/visibility commands ("3 2 1", "get ready...", "hide", "come out")
+        //    - Pending WhatsApp/action approval ("yes send it", "no cancel")
+        if (isFinal && text.isNotEmpty() && onVoiceCommandDetected != null) {
+            val isFlightCmd = com.example.anya_companion.AnyaTravelPlanner.parseFlightCommand(text) !=
+                com.example.anya_companion.AnyaFlightCommand.NONE
+            val isVisCmd = com.example.anya_companion.AnyaBuddyBrain.parseVisibilityCommand(text) !=
+                com.example.anya_companion.AnyaVisibilityCommand.NONE
+            val isPendingApprovalAnswer = com.example.overlay_engine.AnyaOverlayStateBus.hasPendingVoiceApproval &&
+                com.example.agent_orchestrator.SkydiveSafetyGate.parseVoiceConfirmation(text) !=
+                com.example.agent_orchestrator.VoiceConfirmDecision.NONE
+            if (isFlightCmd || isVisCmd || isPendingApprovalAnswer) {
+                val norm = text.lowercase(Locale.US)
+                if (norm != lastCommandNorm || now - lastCommandMs > 2200L) {
+                    lastCommandMs = now
+                    lastCommandNorm = norm
+                    lastTriggerMs = now
+                    onStateChange(VoiceWakeState.TRIGGERED)
+                    onVoiceCommandDetected.invoke(text, text)
+                }
             }
         }
     }
@@ -152,12 +233,12 @@ class AnyaWakeWordController(
         }
 
         override fun onResults(results: Bundle?) {
-            handleCandidates(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+            handleCandidates(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION), isFinal = true)
             scheduleRestart(350L)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            handleCandidates(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
+            handleCandidates(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION), isFinal = false)
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
